@@ -874,256 +874,23 @@ impl OsdEngine {
         yaw_norm: f32,
         light_bg: bool,
     ) {
-        let w = PILL_W * SS;
-        let h = PILL_H * SS;
-        let inv_ss = 1.0 / SS as f32;
-        let half_w = cap_w * 0.5;
-        let half_h = cap_h * 0.5;
-        let radius = half_h;
-
-        let min_x = (((cap_cx - half_w - 6.0) * SS as f32).floor() as i32).max(0);
-        let max_x = (((cap_cx + half_w + 6.0) * SS as f32).ceil() as i32).min(w - 1);
-        let min_y = (((cap_cy - half_h - 5.0) * SS as f32).floor() as i32).max(0);
-        let max_y = (((cap_cy + half_h + 7.0) * SS as f32).ceil() as i32).min(h - 1);
-
-        if self.settings.gaming_mode {
-            let (fill_r, fill_g, fill_b) = sample_int_grid(
-                &self.pill_pixels,
-                w,
-                h,
-                (cap_cx - 2.0) * SS as f32,
-                cap_cy * SS as f32,
-            );
-            for y in min_y..=max_y {
-                let py = y as f32 * inv_ss;
-                let ly = py - cap_cy;
-                let row = (y * w) as usize;
-                for x in min_x..=max_x {
-                    let px = x as f32 * inv_ss;
-                    let lx = px - cap_cx;
-                    let sd = sd_rounded_box(lx, ly, half_w, half_h, radius);
-                    if sd > 0.65 {
-                        continue;
-                    }
-                    let orig = self.pill_pixels[row + x as usize];
-                    let orig_a = (orig >> 24) & 0xFF;
-                    if orig_a == 0 {
-                        continue;
-                    }
-                    let alpha = (0.65 - sd).clamp(0.0, 1.0);
-                    let (kr, kg, kb) = if (-sd) < 1.25 {
-                        (236.0, 242.0, 250.0)
-                    } else {
-                        (
-                            (fill_r * 1.08 + 14.0).min(255.0),
-                            (fill_g * 1.08 + 14.0).min(255.0),
-                            (fill_b * 1.08 + 14.0).min(255.0),
-                        )
-                    };
-                    let orig_r = ((orig >> 16) & 0xFF) as f32;
-                    let orig_g = ((orig >> 8) & 0xFF) as f32;
-                    let orig_b = (orig & 0xFF) as f32;
-                    let ir = (orig_r + (kr - orig_r) * alpha).round().clamp(0.0, 255.0) as u32;
-                    let ig = (orig_g + (kg - orig_g) * alpha).round().clamp(0.0, 255.0) as u32;
-                    let ib = (orig_b + (kb - orig_b) * alpha).round().clamp(0.0, 255.0) as u32;
-                    let knob_a = (orig_a as f32 + (244.0 - orig_a as f32).max(0.0) * alpha)
-                        .round()
-                        .clamp(0.0, 255.0) as u32;
-                    self.pill_pixels[row + x as usize] = (knob_a << 24) | (ir << 16) | (ig << 8) | ib;
-                }
-            }
-            return;
-        }
-
-        self.knob_src.copy_from_slice(&self.pill_pixels);
-        let tilt_mag = pitch_norm.abs().max(yaw_norm.abs());
-        let orbit = self.orbit_angle;
-
-        let sh_off_x = -yaw_norm * 1.4;
-        let sh_off_y = 1.6 + pitch_norm * 0.8;
-        for y in min_y..=max_y {
-            let py = y as f32 * inv_ss;
-            let ly = py - (cap_cy + sh_off_y);
-            let row = (y * w) as usize;
-            for x in min_x..=max_x {
-                let px = x as f32 * inv_ss;
-                let lx = px - (cap_cx + sh_off_x);
-                let sd_shadow = sd_rounded_box(lx, ly, half_w, half_h, radius);
-                if sd_shadow < 4.0 && sd_shadow > -1.0 {
-                    let argb = self.pill_pixels[row + x as usize];
-                    let a = (argb >> 24) & 0xFF;
-                    if a == 0 {
-                        continue;
-                    }
-                    let s = (1.0 - sd_shadow.max(0.0) / 4.0).max(0.0);
-                    let dark = 1.0 - s * s * if light_bg { 0.14 } else { 0.22 };
-                    let r = (((argb >> 16) & 0xFF) as f32 * dark) as u32;
-                    let g = (((argb >> 8) & 0xFF) as f32 * dark) as u32;
-                    let b = ((argb & 0xFF) as f32 * dark) as u32;
-                    self.pill_pixels[row + x as usize] = (a << 24) | (r << 16) | (g << 8) | b;
-                }
-            }
-        }
-
-        for y in min_y..=max_y {
-            let py = y as f32 * inv_ss;
-            let ly = py - cap_cy;
-            let row = (y * w) as usize;
-            let bayer_row = ((y & 3) << 2) as usize;
-            for x in min_x..=max_x {
-                let px = x as f32 * inv_ss;
-                let lx = px - cap_cx;
-                let sd = sd_rounded_box(lx, ly, half_w, half_h, radius);
-                if sd > 0.65 {
-                    continue;
-                }
-
-                let orig = self.pill_pixels[row + x as usize];
-                let orig_a = (orig >> 24) & 0xFF;
-                if orig_a == 0 {
-                    continue;
-                }
-
-                let alpha = (0.65 - sd).clamp(0.0, 1.0);
-                let depth = (-sd).max(0.0);
-                let (nx, ny) = rounded_box_gradient(lx, ly, half_w, half_h, radius);
-
-                let edge_t = (1.0 - depth / 4.5).max(0.0);
-                let edge_curve = edge_t * edge_t;
-                let sx = (cap_cx + lx * 0.70 - nx * edge_curve * 3.8) * SS as f32;
-                let sy = (cap_cy + ly * 0.48 - ny * edge_curve * 3.8) * SS as f32;
-                let disp = edge_curve * 1.25 * SS as f32;
-
-                let (r_r, _, _) = sample_int_grid(&self.knob_src, w, h, sx + nx * disp, sy + ny * disp);
-                let (_, g_g, _) = sample_int_grid(&self.knob_src, w, h, sx, sy);
-                let (_, _, b_b) = sample_int_grid(&self.knob_src, w, h, sx - nx * disp, sy - ny * disp);
-
-                let mut r = r_r * 1.05;
-                let mut g = g_g * 1.05;
-                let mut b = b_b * 1.05;
-
-                let theta_k = ly.atan2(lx * 0.55);
-                let orb_k = theta_k - orbit;
-                let k_wave = (orb_k * 2.0 + depth * 0.45).sin();
-                let k_phase = orb_k * 1.6 + k_wave * 0.8 + cap_cx * 0.03;
-                let (pr, pg, pb) = liquid_caustic_spectrum(k_phase);
-
-                let prism_mask = (-((depth - 1.2) / 1.1).powi(2)).exp();
-                let prism_amp = prism_mask * ((if light_bg { 54.0 } else { 66.0 }) + tilt_mag * 28.0);
-                r += pr * prism_amp;
-                g += pg * prism_amp;
-                b += pb * prism_amp;
-
-                let inner_depth = (-((depth - 2.3) / 0.85).powi(2)).exp();
-                let inner_dark = 1.0 - inner_depth * if light_bg { 0.10 } else { 0.16 };
-                r *= inner_dark;
-                g *= inner_dark;
-                b *= inner_dark;
-
-                let dual_arc_k = (0.5 + 0.5 * (2.0 * orb_k).cos()).powi(2);
-                let base_arc_k = (0.5 + 0.5 * (2.0 * (theta_k - 0.7)).cos()).powf(2.2);
-                let spec_arc = dual_arc_k * 0.72 + base_arc_k * 0.38;
-                let rim = (-((depth - 0.50) / 0.52).powi(2)).exp()
-                    * (0.28 + spec_arc)
-                    * if light_bg { 158.0 } else { 188.0 };
-
-                r += rim * (0.85 + 0.25 * pr);
-                g += rim * (0.88 + 0.20 * pg);
-                b += rim * (0.88 + 0.25 * pb);
-
-                let dither = BAYER_4X4[bayer_row + (x as usize & 3)];
-                let orig_r = ((orig >> 16) & 0xFF) as f32;
-                let orig_g = ((orig >> 8) & 0xFF) as f32;
-                let orig_b = (orig & 0xFF) as f32;
-
-                let ir = (orig_r + (r - orig_r) * alpha + dither + 0.5).floor().clamp(0.0, 255.0) as u32;
-                let ig = (orig_g + (g - orig_g) * alpha + dither + 0.5).floor().clamp(0.0, 255.0) as u32;
-                let ib = (orig_b + (b - orig_b) * alpha + dither + 0.5).floor().clamp(0.0, 255.0) as u32;
-
-                let knob_a = (orig_a as f32 + (244.0 - orig_a as f32).max(0.0) * alpha)
-                    .round()
-                    .clamp(0.0, 255.0) as u32;
-                self.pill_pixels[row + x as usize] = (knob_a << 24) | (ir << 16) | (ig << 8) | ib;
-            }
-        }
-
         let vol = if self.muted { 0.0 } else { self.display_vol.clamp(0.0, 1.0) };
-        let start_lx = half_w * 0.68;
-        let end_lx = -half_w * 0.78;
-        let k_glint_lx = start_lx + (end_lx - start_lx) * vol;
-        let straight_half = (half_w - radius).max(0.0);
-        let dx_arc = (k_glint_lx.abs() - straight_half).max(0.0);
-        let rim_y = -(radius * radius - dx_arc * dx_arc).max(0.0).sqrt();
-        let k_glint_ly = rim_y + 0.15;
-
-        let g_halo_amp = if light_bg { 36.0 } else { 58.0 };
-        let g_streak_amp = if light_bg { 86.0 } else { 138.0 };
-        let g_core_amp = if light_bg { 145.0 } else { 195.0 };
-
-        for y in min_y..=max_y {
-            let py = y as f32 * inv_ss;
-            let ly = py - cap_cy;
-            let row = (y * w) as usize;
-            for x in min_x..=max_x {
-                let px = x as f32 * inv_ss;
-                let lx = px - cap_cx;
-                let sd = sd_rounded_box(lx, ly, half_w, half_h, radius);
-                if sd > 3.2 {
-                    continue;
-                }
-
-                let idx = row + x as usize;
-                let px_val = self.pill_pixels[idx];
-                let pa = (px_val >> 24) & 0xFF;
-                if pa == 0 {
-                    continue;
-                }
-
-                let mut add = 0.0f32;
-                let dx_g = lx - k_glint_lx;
-                let dy_g = ly - k_glint_ly;
-                let dist2 = dx_g * dx_g + dy_g * dy_g;
-                if dist2 < 95.0 {
-                    let (nx, ny) = rounded_box_gradient(lx, ly, half_w, half_h, radius);
-                    let d_tang = dx_g * (-ny) + dy_g * nx;
-                    let d_perp = dx_g * nx + dy_g * ny;
-                    let perp = sd + 0.14;
-                    if d_perp.abs() < 3.6 {
-                        let flat_halo = (-(d_tang * d_tang / 28.0 + perp * perp / 1.55)).exp()
-                            * g_halo_amp;
-                        let flat_streak = (-(d_tang * d_tang / 24.0 + perp * perp / 0.42)).exp()
-                            * g_streak_amp;
-                        let flat_core = (-(d_tang * d_tang / 6.5 + perp * perp / 0.14)).exp()
-                            * g_core_amp;
-                        add += flat_halo + flat_streak + flat_core;
-                    }
-                }
-
-                if sd.abs() < 1.2 {
-                    let edge_mask = (-((sd + 0.30) / 0.42).powi(2)).exp();
-                    if lx > half_w - half_h * 0.95 {
-                        let theta_r = ly.atan2((lx - (half_w - half_h)).max(0.01));
-                        let r_tip = (theta_r - (orbit * 0.25).sin() * 0.15).cos().max(0.0).powf(12.0);
-                        add += r_tip * edge_mask * if light_bg { 56.0 } else { 92.0 };
-                    }
-                    if ly > half_h - 1.6 {
-                        let b_dx = lx - (half_w * 0.12 + (orbit * 0.5).cos() * 2.0);
-                        add += (-(b_dx * b_dx) / 16.0).exp()
-                            * edge_mask
-                            * if light_bg { 44.0 } else { 76.0 };
-                    }
-                }
-
-                if add > 0.5 {
-                    let a_scale = pa as f32 / 255.0;
-                    let a_scaled = add * a_scale;
-                    let pr = (((px_val >> 16) & 0xFF) as f32 + a_scaled).round().clamp(0.0, pa as f32) as u32;
-                    let pg = (((px_val >> 8) & 0xFF) as f32 + a_scaled).round().clamp(0.0, pa as f32) as u32;
-                    let pb = ((px_val & 0xFF) as f32 + a_scaled).round().clamp(0.0, pa as f32) as u32;
-                    self.pill_pixels[idx] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
-                }
-            }
-        }
+        render_liquid_glass_capsule_knob(
+            &mut self.pill_pixels,
+            PILL_W * SS,
+            PILL_H * SS,
+            cap_cx,
+            cap_cy,
+            cap_w,
+            cap_h,
+            vol,
+            self.orbit_angle,
+            pitch_norm,
+            yaw_norm,
+            light_bg,
+            self.settings.gaming_mode,
+            &mut self.knob_src,
+        );
     }
 
     fn project_pill_3d(
@@ -1606,4 +1373,294 @@ fn sample_int_grid_rgba(buf: &[u32], w: i32, h: i32, fx_pos: f32, fy_pos: f32) -
         + (c01 & 0xFF) as f32 * w01
         + (c11 & 0xFF) as f32 * w11;
     (r, g, b, a)
+}
+
+/// Renders the exact LiquidGlass refracting capsule knob (contact shadow, chromatic
+/// edge refraction, prismatic caustic ring, inner depth cushion, dual specular rim,
+/// sliding top glint, and right-tip / bottom-edge micro-glints) onto any 2x SS straight
+/// ARGB8888 buffer. Used 1:1 by both the collapsed pill and the expanded mixer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_liquid_glass_capsule_knob(
+    buf: &mut [u32],
+    w: i32,
+    h: i32,
+    cap_cx: f32,
+    cap_cy: f32,
+    cap_w: f32,
+    cap_h: f32,
+    vol: f32,
+    orbit: f32,
+    pitch_norm: f32,
+    yaw_norm: f32,
+    light_bg: bool,
+    gaming_mode: bool,
+    scratch: &mut Vec<u32>,
+) {
+    let inv_ss = 1.0 / SS as f32;
+    let half_w = cap_w * 0.5;
+    let half_h = cap_h * 0.5;
+    let radius = half_h;
+
+    let min_x = (((cap_cx - half_w - 6.0) * SS as f32).floor() as i32).max(0);
+    let max_x = (((cap_cx + half_w + 6.0) * SS as f32).ceil() as i32).min(w - 1);
+    let min_y = (((cap_cy - half_h - 5.0) * SS as f32).floor() as i32).max(0);
+    let max_y = (((cap_cy + half_h + 7.0) * SS as f32).ceil() as i32).min(h - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    if gaming_mode {
+        let (fill_r, fill_g, fill_b) = sample_int_grid(
+            buf,
+            w,
+            h,
+            (cap_cx - 2.0) * SS as f32,
+            cap_cy * SS as f32,
+        );
+        for y in min_y..=max_y {
+            let py = y as f32 * inv_ss;
+            let ly = py - cap_cy;
+            let row = (y * w) as usize;
+            for x in min_x..=max_x {
+                let px = x as f32 * inv_ss;
+                let lx = px - cap_cx;
+                let sd = sd_rounded_box(lx, ly, half_w, half_h, radius);
+                if sd > 0.65 {
+                    continue;
+                }
+                let orig = buf[row + x as usize];
+                let orig_a = (orig >> 24) & 0xFF;
+                if orig_a == 0 {
+                    continue;
+                }
+                let alpha = (0.65 - sd).clamp(0.0, 1.0);
+                let (kr, kg, kb) = if (-sd) < 1.25 {
+                    (236.0, 242.0, 250.0)
+                } else {
+                    (
+                        (fill_r * 1.08 + 14.0).min(255.0),
+                        (fill_g * 1.08 + 14.0).min(255.0),
+                        (fill_b * 1.08 + 14.0).min(255.0),
+                    )
+                };
+                let orig_r = ((orig >> 16) & 0xFF) as f32;
+                let orig_g = ((orig >> 8) & 0xFF) as f32;
+                let orig_b = (orig & 0xFF) as f32;
+                let ir = (orig_r + (kr - orig_r) * alpha).round().clamp(0.0, 255.0) as u32;
+                let ig = (orig_g + (kg - orig_g) * alpha).round().clamp(0.0, 255.0) as u32;
+                let ib = (orig_b + (kb - orig_b) * alpha).round().clamp(0.0, 255.0) as u32;
+                let knob_a = (orig_a as f32 + (244.0 - orig_a as f32).max(0.0) * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u32;
+                buf[row + x as usize] = (knob_a << 24) | (ir << 16) | (ig << 8) | ib;
+            }
+        }
+        return;
+    }
+
+    // Copy only the knob bounding box into scratch (fast for multi-knob mixer).
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let needed = (bw * bh) as usize;
+    if scratch.len() < needed {
+        scratch.resize(needed, 0);
+    }
+    for dy in 0..bh {
+        let src_start = ((min_y + dy) * w + min_x) as usize;
+        let dst_start = (dy * bw) as usize;
+        scratch[dst_start..dst_start + bw as usize]
+            .copy_from_slice(&buf[src_start..src_start + bw as usize]);
+    }
+    let tilt_mag = pitch_norm.abs().max(yaw_norm.abs());
+
+    // Contact shadow beneath the knob
+    let sh_off_x = -yaw_norm * 1.4;
+    let sh_off_y = 1.6 + pitch_norm * 0.8;
+    for y in min_y..=max_y {
+        let py = y as f32 * inv_ss;
+        let ly = py - (cap_cy + sh_off_y);
+        let row = (y * w) as usize;
+        for x in min_x..=max_x {
+            let px = x as f32 * inv_ss;
+            let lx = px - (cap_cx + sh_off_x);
+            let sd_shadow = sd_rounded_box(lx, ly, half_w, half_h, radius);
+            if sd_shadow < 4.0 && sd_shadow > -1.0 {
+                let argb = buf[row + x as usize];
+                let a = (argb >> 24) & 0xFF;
+                if a == 0 {
+                    continue;
+                }
+                let s = (1.0 - sd_shadow.max(0.0) / 4.0).max(0.0);
+                let dark = 1.0 - s * s * if light_bg { 0.14 } else { 0.22 };
+                let r = (((argb >> 16) & 0xFF) as f32 * dark) as u32;
+                let g = (((argb >> 8) & 0xFF) as f32 * dark) as u32;
+                let b = ((argb & 0xFF) as f32 * dark) as u32;
+                buf[row + x as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    // Refracted glass body, prismatic rim band, inner depth cushion, dual specular rim
+    let min_xf = min_x as f32;
+    let min_yf = min_y as f32;
+    for y in min_y..=max_y {
+        let py = y as f32 * inv_ss;
+        let ly = py - cap_cy;
+        let row = (y * w) as usize;
+        let bayer_row = ((y & 3) << 2) as usize;
+        for x in min_x..=max_x {
+            let px = x as f32 * inv_ss;
+            let lx = px - cap_cx;
+            let sd = sd_rounded_box(lx, ly, half_w, half_h, radius);
+            if sd > 0.65 {
+                continue;
+            }
+
+            let orig = buf[row + x as usize];
+            let orig_a = (orig >> 24) & 0xFF;
+            if orig_a == 0 {
+                continue;
+            }
+
+            let alpha = (0.65 - sd).clamp(0.0, 1.0);
+            let depth = (-sd).max(0.0);
+            let (nx, ny) = rounded_box_gradient(lx, ly, half_w, half_h, radius);
+
+            let edge_t = (1.0 - depth / 4.5).max(0.0);
+            let edge_curve = edge_t * edge_t;
+            let sx = (cap_cx + lx * 0.70 - nx * edge_curve * 3.8) * SS as f32 - min_xf;
+            let sy = (cap_cy + ly * 0.48 - ny * edge_curve * 3.8) * SS as f32 - min_yf;
+            let disp = edge_curve * 1.25 * SS as f32;
+
+            let (r_r, _, _) = sample_int_grid(scratch, bw, bh, sx + nx * disp, sy + ny * disp);
+            let (_, g_g, _) = sample_int_grid(scratch, bw, bh, sx, sy);
+            let (_, _, b_b) = sample_int_grid(scratch, bw, bh, sx - nx * disp, sy - ny * disp);
+
+            let mut r = r_r * 1.05;
+            let mut g = g_g * 1.05;
+            let mut b = b_b * 1.05;
+
+            let theta_k = ly.atan2(lx * 0.55);
+            let orb_k = theta_k - orbit;
+            let k_wave = (orb_k * 2.0 + depth * 0.45).sin();
+            let k_phase = orb_k * 1.6 + k_wave * 0.8 + cap_cx * 0.03;
+            let (pr, pg, pb) = liquid_caustic_spectrum(k_phase);
+
+            let prism_mask = (-((depth - 1.2) / 1.1).powi(2)).exp();
+            let prism_amp = prism_mask * ((if light_bg { 54.0 } else { 66.0 }) + tilt_mag * 28.0);
+            r += pr * prism_amp;
+            g += pg * prism_amp;
+            b += pb * prism_amp;
+
+            let inner_depth = (-((depth - 2.3) / 0.85).powi(2)).exp();
+            let inner_dark = 1.0 - inner_depth * if light_bg { 0.10 } else { 0.16 };
+            r *= inner_dark;
+            g *= inner_dark;
+            b *= inner_dark;
+
+            let dual_arc_k = (0.5 + 0.5 * (2.0 * orb_k).cos()).powi(2);
+            let base_arc_k = (0.5 + 0.5 * (2.0 * (theta_k - 0.7)).cos()).powf(2.2);
+            let spec_arc = dual_arc_k * 0.72 + base_arc_k * 0.38;
+            let rim = (-((depth - 0.50) / 0.52).powi(2)).exp()
+                * (0.28 + spec_arc)
+                * if light_bg { 158.0 } else { 188.0 };
+
+            r += rim * (0.85 + 0.25 * pr);
+            g += rim * (0.88 + 0.20 * pg);
+            b += rim * (0.88 + 0.25 * pb);
+
+            let dither = BAYER_4X4[bayer_row + (x as usize & 3)];
+            let orig_r = ((orig >> 16) & 0xFF) as f32;
+            let orig_g = ((orig >> 8) & 0xFF) as f32;
+            let orig_b = (orig & 0xFF) as f32;
+
+            let ir = (orig_r + (r - orig_r) * alpha + dither + 0.5).floor().clamp(0.0, 255.0) as u32;
+            let ig = (orig_g + (g - orig_g) * alpha + dither + 0.5).floor().clamp(0.0, 255.0) as u32;
+            let ib = (orig_b + (b - orig_b) * alpha + dither + 0.5).floor().clamp(0.0, 255.0) as u32;
+
+            let knob_a = (orig_a as f32 + (244.0 - orig_a as f32).max(0.0) * alpha)
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            buf[row + x as usize] = (knob_a << 24) | (ir << 16) | (ig << 8) | ib;
+        }
+    }
+
+    // Sliding top specular glint + right-tip & bottom-edge micro-glints
+    let vol = vol.clamp(0.0, 1.0);
+    let start_lx = half_w * 0.68;
+    let end_lx = -half_w * 0.78;
+    let k_glint_lx = start_lx + (end_lx - start_lx) * vol;
+    let straight_half = (half_w - radius).max(0.0);
+    let dx_arc = (k_glint_lx.abs() - straight_half).max(0.0);
+    let rim_y = -(radius * radius - dx_arc * dx_arc).max(0.0).sqrt();
+    let k_glint_ly = rim_y + 0.15;
+
+    let g_halo_amp = if light_bg { 36.0 } else { 58.0 };
+    let g_streak_amp = if light_bg { 86.0 } else { 138.0 };
+    let g_core_amp = if light_bg { 145.0 } else { 195.0 };
+
+    for y in min_y..=max_y {
+        let py = y as f32 * inv_ss;
+        let ly = py - cap_cy;
+        let row = (y * w) as usize;
+        for x in min_x..=max_x {
+            let px = x as f32 * inv_ss;
+            let lx = px - cap_cx;
+            let sd = sd_rounded_box(lx, ly, half_w, half_h, radius);
+            if sd > 3.2 {
+                continue;
+            }
+
+            let idx = row + x as usize;
+            let px_val = buf[idx];
+            let pa = (px_val >> 24) & 0xFF;
+            if pa == 0 {
+                continue;
+            }
+
+            let mut add = 0.0f32;
+            let dx_g = lx - k_glint_lx;
+            let dy_g = ly - k_glint_ly;
+            let dist2 = dx_g * dx_g + dy_g * dy_g;
+            if dist2 < 95.0 {
+                let (nx, ny) = rounded_box_gradient(lx, ly, half_w, half_h, radius);
+                let d_tang = dx_g * (-ny) + dy_g * nx;
+                let d_perp = dx_g * nx + dy_g * ny;
+                let perp = sd + 0.14;
+                if d_perp.abs() < 3.6 {
+                    let flat_halo = (-(d_tang * d_tang / 28.0 + perp * perp / 1.55)).exp()
+                        * g_halo_amp;
+                    let flat_streak = (-(d_tang * d_tang / 24.0 + perp * perp / 0.42)).exp()
+                        * g_streak_amp;
+                    let flat_core = (-(d_tang * d_tang / 6.5 + perp * perp / 0.14)).exp()
+                        * g_core_amp;
+                    add += flat_halo + flat_streak + flat_core;
+                }
+            }
+
+            if sd.abs() < 1.2 {
+                let edge_mask = (-((sd + 0.30) / 0.42).powi(2)).exp();
+                if lx > half_w - half_h * 0.95 {
+                    let theta_r = ly.atan2((lx - (half_w - half_h)).max(0.01));
+                    let r_tip = (theta_r - (orbit * 0.25).sin() * 0.15).cos().max(0.0).powf(12.0);
+                    add += r_tip * edge_mask * if light_bg { 56.0 } else { 92.0 };
+                }
+                if ly > half_h - 1.6 {
+                    let b_dx = lx - (half_w * 0.12 + (orbit * 0.5).cos() * 2.0);
+                    add += (-(b_dx * b_dx) / 16.0).exp()
+                        * edge_mask
+                        * if light_bg { 44.0 } else { 76.0 };
+                }
+            }
+
+            if add > 0.5 {
+                let a_scale = pa as f32 / 255.0;
+                let a_scaled = add * a_scale;
+                let pr = (((px_val >> 16) & 0xFF) as f32 + a_scaled).round().clamp(0.0, pa as f32) as u32;
+                let pg = (((px_val >> 8) & 0xFF) as f32 + a_scaled).round().clamp(0.0, pa as f32) as u32;
+                let pb = ((px_val & 0xFF) as f32 + a_scaled).round().clamp(0.0, pa as f32) as u32;
+                buf[idx] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+    }
 }

@@ -1,10 +1,10 @@
 use crate::core::overlay_ui::{
     blend_pixel_over, draw_rounded_rect_solid, draw_speaker_icon, draw_spectrum_bar,
-    draw_vector_text_right, spectrum_gradient_color,
+    draw_vector_text_right,
 };
 use crate::core::{
-    box_blur_h, box_blur_v, liquid_caustic_spectrum, rounded_box_gradient, sd_rounded_box, BAR_H,
-    BAR_X, BAR_Y, BG_PAD, PILL_H, PILL_W, SS,
+    box_blur_h, box_blur_v, liquid_caustic_spectrum, render_liquid_glass_capsule_knob,
+    rounded_box_gradient, sd_rounded_box, BAR_H, BAR_X, BAR_Y, BG_PAD, PILL_H, PILL_W, SS,
 };
 
 pub const MAX_VISIBLE_APPS: usize = 4;
@@ -155,6 +155,9 @@ pub fn render_mixer_frame(
     };
 
     let light_bg = bg_luma > 0.52;
+    let mut knob_scratch: Vec<u32> = Vec::new();
+    let knob_pitch = mouse_ny * 0.4;
+    let knob_yaw = mouse_nx * 0.4;
     let pw = PILL_W * SS;
     let ph = pill_h * SS;
     let mut pill = vec![0u32; (pw * ph) as usize];
@@ -409,7 +412,7 @@ pub fn render_mixer_frame(
         );
     }
     if !master_muted {
-        draw_capsule_knob(
+        render_liquid_glass_capsule_knob(
             &mut pill,
             pw,
             ph,
@@ -418,7 +421,12 @@ pub fn render_mixer_frame(
             m_cap_w,
             m_cap_h,
             master_fill,
+            orbit,
+            knob_pitch,
+            knob_yaw,
             light_bg && !gaming_mode,
+            gaming_mode,
+            &mut knob_scratch,
         );
     }
     let m_label = if master_muted {
@@ -531,7 +539,7 @@ pub fn render_mixer_frame(
             );
         }
         if !app.muted {
-            draw_capsule_knob(
+            render_liquid_glass_capsule_knob(
                 &mut pill,
                 pw,
                 ph,
@@ -540,7 +548,12 @@ pub fn render_mixer_frame(
                 cap_w,
                 cap_h,
                 fill,
+                orbit,
+                knob_pitch,
+                knob_yaw,
                 light_bg && !gaming_mode,
+                gaming_mode,
+                &mut knob_scratch,
             );
         }
 
@@ -601,59 +614,6 @@ pub fn render_mixer_frame(
     }
 
     pill_h
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_capsule_knob(
-    buf: &mut [u32],
-    w: i32,
-    h: i32,
-    cx: f32,
-    cy: f32,
-    kw: f32,
-    kh: f32,
-    fill_ratio: f32,
-    light_bg: bool,
-) {
-    let hw = kw * 0.5;
-    let hh = kh * 0.5;
-    let rad = hh;
-    let (cr, cg, cb) = spectrum_gradient_color(fill_ratio);
-    let inv_ss = 1.0 / SS as f32;
-    let min_x = (((cx - hw - 2.0) * SS as f32).floor() as i32).max(0);
-    let max_x = (((cx + hw + 2.0) * SS as f32).ceil() as i32).min(w - 1);
-    let min_y = (((cy - hh - 2.0) * SS as f32).floor() as i32).max(0);
-    let max_y = (((cy + hh + 2.0) * SS as f32).ceil() as i32).min(h - 1);
-
-    for y in min_y..=max_y {
-        let py = y as f32 * inv_ss;
-        let row = (y * w) as usize;
-        for x in min_x..=max_x {
-            let px = x as f32 * inv_ss;
-            let sd = sd_rounded_box(px - cx, py - cy, hw, hh, rad);
-            if sd < 0.65 {
-                let cov = (0.65 - sd).clamp(0.0, 1.0);
-                let inside = (-sd).max(0.0);
-                let t_x = ((px - (cx - hw)) / kw).clamp(0.0, 1.0);
-                let (lr, lg, lb) = spectrum_gradient_color((fill_ratio - 0.14 + t_x * 0.22).clamp(0.0, 1.0));
-                let mut r = cr * 0.45 + lr * 0.55;
-                let mut g = cg * 0.45 + lg * 0.55;
-                let mut b = cb * 0.45 + lb * 0.55;
-                // Flat subtle specular sheen + white glass border
-                let sheen = (1.0 - ((py - (cy - hh)) / kh).clamp(0.0, 1.0)) * 28.0;
-                r += sheen;
-                g += sheen;
-                b += sheen;
-                if inside < 1.15 {
-                    let rim = (1.0 - inside / 1.15) * if light_bg { 0.85 } else { 0.92 };
-                    r = r * (1.0 - rim) + 255.0 * rim;
-                    g = g * (1.0 - rim) + 255.0 * rim;
-                    b = b * (1.0 - rim) + 255.0 * rim;
-                }
-                blend_pixel_over(&mut buf[row + x as usize], r, g, b, cov);
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
