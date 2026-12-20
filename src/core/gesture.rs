@@ -7,13 +7,16 @@ struct Sample {
     t_ms: u64,
 }
 
-/// Lightweight, human-friendly **exactly-2-circle** mouse gesture recognizer (CW or CCW).
-/// Uses cumulative turning angle over a rolling time window with configurable size
-/// deadzones (min/max diameter) and minimum speed.
+/// Lightweight, human-friendly circle mouse gesture recognizer (CW or CCW).
+/// Supports a configurable turn range (default 2..=3 turns) or strict exact turn count
+/// (e.g. strictly 2 turns), size deadzones (min/max diameter), and minimum speed.
 pub struct CircleGestureDetector {
     samples: Vec<Sample>,
     last_trigger_ms: u64,
     has_triggered: bool,
+    pub min_turns: u32,
+    pub max_turns: u32,
+    pub strict_turns: bool,
     pub min_extent_px: f32,
     pub max_extent_px: f32,
     pub min_speed_px_s: f32,
@@ -26,47 +29,80 @@ impl Default for CircleGestureDetector {
 }
 
 impl CircleGestureDetector {
-    /// Maximum age of points kept in the rolling gesture buffer.
-    const WINDOW_MS: u64 = 1900;
     /// Pause longer than this ends the current continuous motion.
     const MAX_GAP_MS: u64 = 240;
     /// Minimum cursor travel between consecutive recorded samples (filters jitter).
     const MIN_STEP_PX: f32 = 7.0;
-    /// Cooldown after a successful trigger or canceled 3+ circle spin.
+    /// Cooldown after a successful trigger or canceled excess-circle spin.
     const COOLDOWN_MS: u64 = 1200;
-    /// Trigger threshold: ~1.85 full turns (forgiving for human-drawn 2 circles).
-    const REQUIRED_ANGLE_RAD: f32 = TAU * 1.85;
-    /// If the user keeps spinning into a 3rd circle (~2.55+ turns), cancel!
-    const MAX_ANGLE_RAD: f32 = TAU * 2.55;
     /// Minimum fraction of turning energy in the dominant direction (rejects figure-8/zigzags).
     const MIN_DIR_CONSISTENCY: f32 = 0.78;
     /// Max aspect ratio so slightly oval human circles pass while flat lines fail.
     const MAX_ASPECT_RATIO: f32 = 2.75;
-    /// Minimum total path length (px).
-    const MIN_PATH_PX: f32 = 240.0;
 
     pub fn new() -> Self {
         Self {
-            samples: Vec::with_capacity(96),
+            samples: Vec::with_capacity(128),
             last_trigger_ms: 0,
             has_triggered: false,
+            min_turns: 2,
+            max_turns: 3,
+            strict_turns: false,
             min_extent_px: 42.0,
             max_extent_px: 520.0,
             min_speed_px_s: 220.0,
         }
     }
 
-    pub fn apply_config(&mut self, min_size_px: u32, max_size_px: u32, min_speed_px_s: u32) {
+    pub fn apply_config(
+        &mut self,
+        min_turns: u32,
+        max_turns: u32,
+        strict_turns: bool,
+        min_size_px: u32,
+        max_size_px: u32,
+        min_speed_px_s: u32,
+    ) {
+        self.min_turns = min_turns.clamp(1, 10);
+        self.max_turns = max_turns.clamp(self.min_turns, 10);
+        self.strict_turns = strict_turns;
         self.min_extent_px = (min_size_px as f32).clamp(20.0, 300.0);
         self.max_extent_px = (max_size_px as f32).max(self.min_extent_px + 20.0).clamp(80.0, 1200.0);
         self.min_speed_px_s = (min_speed_px_s as f32).clamp(50.0, 2000.0);
+    }
+
+    fn effective_max_turns(&self) -> u32 {
+        if self.strict_turns {
+            self.min_turns
+        } else {
+            self.max_turns.max(self.min_turns)
+        }
+    }
+
+    fn required_angle_rad(&self) -> f32 {
+        (self.min_turns as f32 - 0.15).max(0.80) * TAU
+    }
+
+    fn max_angle_rad(&self) -> f32 {
+        (self.effective_max_turns() as f32 + 0.55) * TAU
+    }
+
+    /// Extra radians tolerated after reaching `min_turns` while waiting for the mouse to settle.
+    /// Exceeding this cancels the spawn (e.g. spinning a 3rd circle when strict=2, or a 4th when range=2..=3).
+    pub fn max_extra_rad_while_settling(&self) -> f32 {
+        let extra_turns = self.effective_max_turns().saturating_sub(self.min_turns) as f32;
+        (extra_turns + 0.65) * TAU
+    }
+
+    fn window_ms(&self) -> u64 {
+        (950 + self.effective_max_turns() as u64 * 600).clamp(1600, 6800)
     }
 
     pub fn reset(&mut self) {
         self.samples.clear();
     }
 
-    /// Cancels a pending gesture and applies cooldown (used when user continues into a 3rd circle).
+    /// Cancels a pending gesture and applies cooldown (used when user exceeds max allowed circles).
     pub fn cancel_with_cooldown(&mut self, t_ms: u64) {
         self.samples.clear();
         self.last_trigger_ms = t_ms;
@@ -74,8 +110,7 @@ impl CircleGestureDetector {
     }
 
     /// Feeds a cursor position sample `(x, y)` at monotonic time `t_ms`.
-    /// Returns `Some(direction)` (`+1.0` CW / `-1.0` CCW) when two continuous circles
-    /// are detected within the configured deadzone and speed thresholds.
+    /// Returns `Some(direction)` (`+1.0` CW / `-1.0` CCW) when the gesture matches.
     pub fn push(&mut self, x: f32, y: f32, t_ms: u64) -> Option<f32> {
         if self.has_triggered && t_ms.saturating_sub(self.last_trigger_ms) < Self::COOLDOWN_MS {
             return None;
@@ -94,16 +129,21 @@ impl CircleGestureDetector {
 
         self.samples.push(Sample { x, y, t_ms });
 
-        let cutoff = t_ms.saturating_sub(Self::WINDOW_MS);
+        let cutoff = t_ms.saturating_sub(self.window_ms());
         if let Some(first_keep) = self.samples.iter().position(|s| s.t_ms >= cutoff) {
             if first_keep > 0 {
                 self.samples.drain(0..first_keep);
             }
         }
 
-        if self.samples.len() < 12 {
+        let min_samples = (6 * self.min_turns as usize).max(8);
+        if self.samples.len() < min_samples {
             return None;
         }
+
+        let req_rad = self.required_angle_rad();
+        let max_rad = self.max_angle_rad();
+        let min_path_px = 120.0 * self.min_turns as f32;
 
         let mut net_angle = 0.0f32;
         let mut abs_angle = 0.0f32;
@@ -142,13 +182,12 @@ impl CircleGestureDetector {
                 abs_angle += dtheta.abs();
             }
 
-            // Already 3+ continuous circles inside this stroke -> cancel completely.
-            if net_angle.abs() >= Self::MAX_ANGLE_RAD {
+            if net_angle.abs() >= max_rad {
                 self.cancel_with_cooldown(t_ms);
                 return None;
             }
 
-            if candidate.is_none() && net_angle.abs() >= Self::REQUIRED_ANGLE_RAD && abs_angle > 0.0 {
+            if candidate.is_none() && net_angle.abs() >= req_rad && abs_angle > 0.0 {
                 let consistency = net_angle.abs() / abs_angle;
                 let w = max_x - min_x;
                 let h = max_y - min_y;
@@ -162,7 +201,7 @@ impl CircleGestureDetector {
                     && min_dim >= self.min_extent_px
                     && max_dim <= self.max_extent_px
                     && aspect <= Self::MAX_ASPECT_RATIO
-                    && path_len >= Self::MIN_PATH_PX
+                    && path_len >= min_path_px
                     && speed >= self.min_speed_px_s
                 {
                     candidate = Some(if net_angle >= 0.0 { 1.0 } else { -1.0 });
@@ -224,32 +263,45 @@ mod tests {
     }
 
     #[test]
-    fn rejects_single_circle() {
+    fn rejects_single_circle_by_default() {
         let mut det = CircleGestureDetector::new();
         assert_eq!(feed_circle_dt(&mut det, 1.0, 1.0, 60.0, 60.0, 0, 20), None);
     }
 
     #[test]
+    fn triggers_on_single_circle_when_configured() {
+        let mut det = CircleGestureDetector::new();
+        det.apply_config(1, 2, false, 40, 500, 150);
+        assert_eq!(feed_circle_dt(&mut det, 1.0, 1.0, 60.0, 60.0, 0, 20), Some(1.0));
+    }
+
+    #[test]
+    fn range_vs_strict_extra_rad_differs() {
+        let mut det = CircleGestureDetector::new();
+        det.apply_config(2, 3, false, 42, 520, 220);
+        assert!((det.max_extra_rad_while_settling() - 1.65 * TAU).abs() < 0.01);
+        det.apply_config(2, 3, true, 42, 520, 220);
+        assert!((det.max_extra_rad_while_settling() - 0.65 * TAU).abs() < 0.01);
+    }
+
+    #[test]
     fn rejects_circle_smaller_than_deadzone() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(90, 400, 150);
-        // ~60px diameter (< 90px min deadzone)
+        det.apply_config(2, 3, false, 90, 400, 150);
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 30.0, 30.0, 0, 20), None);
     }
 
     #[test]
     fn rejects_circle_larger_than_max_deadzone() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(40, 120, 150);
-        // ~200px diameter (> 120px max deadzone)
+        det.apply_config(2, 3, false, 40, 120, 150);
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 100.0, 100.0, 0, 20), None);
     }
 
     #[test]
     fn rejects_too_slow_circles() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(40, 500, 700);
-        // ~52px radius at 80ms/step -> slow speed < 700 px/s
+        det.apply_config(2, 3, false, 40, 500, 700);
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 52.0, 52.0, 0, 80), None);
     }
 

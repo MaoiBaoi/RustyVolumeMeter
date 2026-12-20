@@ -8,6 +8,11 @@ pub struct AppSettings {
     pub disable_refraction: bool,
     pub gaming_mode: bool,
     pub live_blur_mode: bool,
+    pub gesture_enabled: bool,
+    pub gesture_active_while_gaming: bool,
+    pub gesture_strict_turns: bool,
+    pub gesture_min_turns: u32,
+    pub gesture_max_turns: u32,
     pub gesture_min_size_px: u32,
     pub gesture_max_size_px: u32,
     pub gesture_min_speed_px_s: u32,
@@ -20,6 +25,11 @@ impl Default for AppSettings {
             disable_refraction: false,
             gaming_mode: false,
             live_blur_mode: true,
+            gesture_enabled: true,
+            gesture_active_while_gaming: false,
+            gesture_strict_turns: false,
+            gesture_min_turns: 2,
+            gesture_max_turns: 3,
             gesture_min_size_px: 42,
             gesture_max_size_px: 520,
             gesture_min_speed_px_s: 220,
@@ -112,6 +122,22 @@ pub fn load_settings() -> AppSettings {
                 }
                 "gaming_mode" => settings.gaming_mode = parse_bool(v, settings.gaming_mode),
                 "live_blur_mode" => settings.live_blur_mode = parse_bool(v, settings.live_blur_mode),
+                "gesture_enabled" => {
+                    settings.gesture_enabled = parse_bool(v, settings.gesture_enabled)
+                }
+                "gesture_active_while_gaming" => {
+                    settings.gesture_active_while_gaming =
+                        parse_bool(v, settings.gesture_active_while_gaming)
+                }
+                "gesture_strict_turns" => {
+                    settings.gesture_strict_turns = parse_bool(v, settings.gesture_strict_turns)
+                }
+                "gesture_min_turns" => {
+                    settings.gesture_min_turns = parse_u32(v, settings.gesture_min_turns, 1, 10)
+                }
+                "gesture_max_turns" => {
+                    settings.gesture_max_turns = parse_u32(v, settings.gesture_max_turns, 1, 10)
+                }
                 "gesture_min_size_px" => {
                     settings.gesture_min_size_px =
                         parse_u32(v, settings.gesture_min_size_px, 20, 300)
@@ -128,6 +154,9 @@ pub fn load_settings() -> AppSettings {
             }
         }
     }
+    if settings.gesture_max_turns < settings.gesture_min_turns {
+        settings.gesture_max_turns = settings.gesture_min_turns;
+    }
     if settings.gesture_max_size_px < settings.gesture_min_size_px + 20 {
         settings.gesture_max_size_px = (settings.gesture_min_size_px + 20).min(1200);
     }
@@ -143,6 +172,11 @@ pub fn save_settings(s: &AppSettings) {
          disable_refraction = {}\n\
          gaming_mode = {}\n\
          live_blur_mode = {}\n\
+         gesture_enabled = {}\n\
+         gesture_active_while_gaming = {}\n\
+         gesture_strict_turns = {}\n\
+         gesture_min_turns = {}\n\
+         gesture_max_turns = {}\n\
          gesture_min_size_px = {}\n\
          gesture_max_size_px = {}\n\
          gesture_min_speed_px_s = {}\n",
@@ -150,6 +184,11 @@ pub fn save_settings(s: &AppSettings) {
         s.disable_refraction,
         s.gaming_mode,
         s.live_blur_mode,
+        s.gesture_enabled,
+        s.gesture_active_while_gaming,
+        s.gesture_strict_turns,
+        s.gesture_min_turns,
+        s.gesture_max_turns,
         s.gesture_min_size_px,
         s.gesture_max_size_px,
         s.gesture_min_speed_px_s

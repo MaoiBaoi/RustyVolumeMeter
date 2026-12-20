@@ -9,9 +9,10 @@ use windows::Win32::Foundation::{
     SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -28,12 +29,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, LoadIconW,
+    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowRect, KillTimer, LoadCursorW, LoadIconW,
     LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetCursor, SetForegroundWindow, SetProcessDPIAware, SetTimer, SetWindowDisplayAffinity,
     ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
@@ -69,6 +72,43 @@ const CMD_TOGGLE_BLUR: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
 
 const SELF_EVENT_CONTEXT: GUID = GUID::from_u128(0x9E2450E8_4F92_4867_8F59_81A746368F12);
+
+unsafe fn is_game_or_fullscreen_active() -> bool {
+    if let Ok(state) = SHQueryUserNotificationState() {
+        if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY {
+            return true;
+        }
+    }
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut cls_buf = [0u16; 64];
+    let len = GetClassNameW(fg, &mut cls_buf) as usize;
+    if len > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+    }
+    let mut wr = RECT::default();
+    if GetWindowRect(fg, &mut wr).is_err() {
+        return false;
+    }
+    let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if mon.0.is_null() {
+        return false;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return false;
+    }
+    let mr = mi.rcMonitor;
+    wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+}
 
 pub fn find_osd_window() -> Option<HWND> {
     unsafe { FindWindowW(OSD_CLASS, None).ok().filter(|h| !h.0.is_null()) }
@@ -383,6 +423,9 @@ impl Win32Host {
         let settings = load_settings();
         let mut gesture = CircleGestureDetector::new();
         gesture.apply_config(
+            settings.gesture_min_turns,
+            settings.gesture_max_turns,
+            settings.gesture_strict_turns,
             settings.gesture_min_size_px,
             settings.gesture_max_size_px,
             settings.gesture_min_speed_px_s,
@@ -840,6 +883,9 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(ref mut host) = *guard {
                         host.engine.apply_settings(new_settings);
                         host.gesture.apply_config(
+                            new_settings.gesture_min_turns,
+                            new_settings.gesture_max_turns,
+                            new_settings.gesture_strict_turns,
                             new_settings.gesture_min_size_px,
                             new_settings.gesture_max_size_px,
                             new_settings.gesture_min_speed_px_s,
@@ -942,6 +988,34 @@ unsafe extern "system" fn wnd_proc(
                 let mut need_show = false;
                 let mut need_timer = false;
                 let mut timer_ms = 8u32;
+                let mut enabled = true;
+                let mut allow_gaming = false;
+                HOST.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut host) = *guard {
+                            enabled = host.engine.settings.gesture_enabled;
+                            allow_gaming = host.engine.settings.gesture_active_while_gaming;
+                            if !enabled || host.engine.is_dragging {
+                                host.gesture.reset();
+                                host.pending_spawn = false;
+                            }
+                        }
+                    }
+                });
+                if !enabled {
+                    return LRESULT(0);
+                }
+                if !allow_gaming && is_game_or_fullscreen_active() {
+                    HOST.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(ref mut host) = *guard {
+                                host.gesture.reset();
+                                host.pending_spawn = false;
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     HOST.with(|cell| {
@@ -960,7 +1034,7 @@ unsafe extern "system" fn wnd_proc(
                                     let dy = (pt.y - host.settle_last_y) as f32;
 
                                     // Track extra rotation while waiting to settle: if user keeps
-                                    // spinning into a 3rd circle (~>= 0.65 extra turn), cancel!
+                                    // spinning beyond allowed max turns, cancel!
                                     let vx = pt.x as f32 - host.pending_prev_x;
                                     let vy = pt.y as f32 - host.pending_prev_y;
                                     if vx.hypot(vy) >= 7.0 {
@@ -982,7 +1056,9 @@ unsafe extern "system" fn wnd_proc(
                                         host.pending_prev_x = pt.x as f32;
                                         host.pending_prev_y = pt.y as f32;
                                     }
-                                    if host.pending_extra_rad >= std::f32::consts::TAU * 0.65 {
+                                    if host.pending_extra_rad
+                                        >= host.gesture.max_extra_rad_while_settling()
+                                    {
                                         host.pending_spawn = false;
                                         host.gesture.cancel_with_cooldown(now_ms);
                                         return;

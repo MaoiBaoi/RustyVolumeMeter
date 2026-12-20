@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
     GetWindowTextW, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassExW,
@@ -23,7 +24,7 @@ use crate::config::{load_settings, save_settings, AppSettings};
 use super::{notify_osd_settings_changed, trigger_osd_test};
 
 const WIN_W: i32 = 456;
-const WIN_H: i32 = 508;
+const WIN_H: i32 = 592;
 
 const ID_CHK_CPU: usize = 101;
 const ID_CHK_GPU: usize = 102;
@@ -37,12 +38,22 @@ const ID_EDT_GESTURE_MIN: usize = 109;
 const ID_EDT_GESTURE_MAX: usize = 110;
 const ID_EDT_GESTURE_SPEED: usize = 111;
 const ID_BTN_APPLY_GESTURE: usize = 112;
+const ID_CHK_GESTURE_ENABLED: usize = 113;
+const ID_CHK_GESTURE_GAMING: usize = 114;
+const ID_CHK_GESTURE_STRICT: usize = 115;
+const ID_EDT_TURNS_MIN: usize = 116;
+const ID_EDT_TURNS_MAX: usize = 117;
 
 struct SettingsUi {
     chk_cpu: HWND,
     chk_gpu: HWND,
     chk_no_refract: HWND,
     chk_gaming: HWND,
+    chk_gesture_enabled: HWND,
+    chk_gesture_gaming: HWND,
+    chk_gesture_strict: HWND,
+    edt_turns_min: HWND,
+    edt_turns_max: HWND,
     edt_gesture_min: HWND,
     edt_gesture_max: HWND,
     edt_gesture_speed: HWND,
@@ -124,6 +135,19 @@ unsafe fn sync_controls_and_apply(ui: &mut SettingsUi, message_prefix: &str) {
     set_check(ui.chk_gpu, ui.settings.use_gpu);
     set_check(ui.chk_no_refract, ui.settings.disable_refraction);
     set_check(ui.chk_gaming, ui.settings.gaming_mode);
+    set_check(ui.chk_gesture_enabled, ui.settings.gesture_enabled);
+    set_check(ui.chk_gesture_gaming, ui.settings.gesture_active_while_gaming);
+    set_check(ui.chk_gesture_strict, ui.settings.gesture_strict_turns);
+    set_u32_text(ui.edt_turns_min, ui.settings.gesture_min_turns);
+    set_u32_text(
+        ui.edt_turns_max,
+        if ui.settings.gesture_strict_turns {
+            ui.settings.gesture_min_turns
+        } else {
+            ui.settings.gesture_max_turns
+        },
+    );
+    let _ = EnableWindow(ui.edt_turns_max, !ui.settings.gesture_strict_turns);
     set_u32_text(ui.edt_gesture_min, ui.settings.gesture_min_size_px);
     set_u32_text(ui.edt_gesture_max, ui.settings.gesture_max_size_px);
     set_u32_text(ui.edt_gesture_speed, ui.settings.gesture_min_speed_px_s);
@@ -167,27 +191,38 @@ unsafe extern "system" fn settings_wnd_proc(
             let chk_gaming = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Ultra Lightweight / Gaming Mode"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, 32, 232, 376, 22, ID_CHK_GAMING, font_body);
             create_ctrl(hwnd, hinst, w!("STATIC"), w!("Disables blur, capture, caustics & 3D tilt for lowest overhead."), 0x0080, 50, 254, 366, 18, 0, font_muted);
 
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Circle Gesture Deadzone && Speed (Beta)"), BS_GROUPBOX as u32, 18, 292, 404, 118, 0, font_bold);
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min circle size (px):"), 0, 32, 319, 150, 20, 0, font_body);
-            let edt_gesture_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("42"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 317, 68, 22, ID_EDT_GESTURE_MIN, font_body);
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("(20-300, smaller ignored)"), 0, 266, 320, 148, 18, 0, font_muted);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Circle Gesture (Beta)"), BS_GROUPBOX as u32, 18, 292, 404, 202, 0, font_bold);
+            let chk_gesture_enabled = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Enable circle mouse gesture"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, 32, 316, 220, 22, ID_CHK_GESTURE_ENABLED, font_body);
+            let chk_gesture_gaming = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Active while gaming (fullscreen)"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, 32, 342, 260, 22, ID_CHK_GESTURE_GAMING, font_body);
 
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Max circle size (px):"), 0, 32, 347, 150, 20, 0, font_body);
-            let edt_gesture_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("520"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 345, 68, 22, ID_EDT_GESTURE_MAX, font_body);
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("(80-1200, larger ignored)"), 0, 266, 348, 148, 18, 0, font_muted);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Turns (1-10) min:"), 0, 32, 374, 108, 20, 0, font_body);
+            let edt_turns_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("2"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 142, 372, 42, 22, ID_EDT_TURNS_MIN, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("max:"), 0, 192, 374, 34, 20, 0, font_body);
+            let edt_turns_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("3"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 226, 372, 42, 22, ID_EDT_TURNS_MAX, font_body);
+            let chk_gesture_strict = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Strict (min only)"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, 278, 372, 132, 22, ID_CHK_GESTURE_STRICT, font_body);
 
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min speed (px/s):"), 0, 32, 375, 150, 20, 0, font_body);
-            let edt_gesture_speed = create_ctrl(hwnd, hinst, w!("EDIT"), w!("220"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 373, 68, 22, ID_EDT_GESTURE_SPEED, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Apply"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 268, 372, 74, 24, ID_BTN_APPLY_GESTURE, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min circle size (px):"), 0, 32, 404, 150, 20, 0, font_body);
+            let edt_gesture_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("42"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 402, 68, 22, ID_EDT_GESTURE_MIN, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("(20-300, smaller ignored)"), 0, 266, 405, 148, 18, 0, font_muted);
 
-            let lbl_status = create_ctrl(hwnd, hinst, w!("STATIC"), w!("Ready."), 0, 20, 418, 402, 18, ID_LBL_STATUS, font_muted);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Test OSD"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 18, 442, 100, 28, ID_BTN_TEST, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Reset Defaults"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 126, 442, 114, 28, ID_BTN_RESET, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Close"), BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, 326, 442, 96, 28, ID_BTN_CLOSE, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Max circle size (px):"), 0, 32, 432, 150, 20, 0, font_body);
+            let edt_gesture_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("520"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 430, 68, 22, ID_EDT_GESTURE_MAX, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("(80-1200, larger ignored)"), 0, 266, 433, 148, 18, 0, font_muted);
+
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min speed (px/s):"), 0, 32, 460, 150, 20, 0, font_body);
+            let edt_gesture_speed = create_ctrl(hwnd, hinst, w!("EDIT"), w!("220"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 458, 68, 22, ID_EDT_GESTURE_SPEED, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Apply"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 268, 457, 74, 24, ID_BTN_APPLY_GESTURE, font_body);
+
+            let lbl_status = create_ctrl(hwnd, hinst, w!("STATIC"), w!("Ready."), 0, 20, 502, 402, 18, ID_LBL_STATUS, font_muted);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Test OSD"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 18, 526, 100, 28, ID_BTN_TEST, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Reset Defaults"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 126, 526, 114, 28, ID_BTN_RESET, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Close"), BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, 326, 526, 96, 28, ID_BTN_CLOSE, font_body);
 
             let settings = load_settings();
             let mut ui = SettingsUi {
                 chk_cpu, chk_gpu, chk_no_refract, chk_gaming,
+                chk_gesture_enabled, chk_gesture_gaming, chk_gesture_strict,
+                edt_turns_min, edt_turns_max,
                 edt_gesture_min, edt_gesture_max, edt_gesture_speed,
                 lbl_status, font_title, font_bold, font_body, font_muted, bg_brush, settings,
             };
@@ -225,13 +260,32 @@ unsafe extern "system" fn settings_wnd_proc(
                                 ID_CHK_GPU => { ui.settings.use_gpu = true; sync_controls_and_apply(ui, "Saved: GPU backend"); }
                                 ID_CHK_NO_REFRACT => { ui.settings.disable_refraction = is_checked(ui.chk_no_refract); sync_controls_and_apply(ui, "Saved"); }
                                 ID_CHK_GAMING => { ui.settings.gaming_mode = is_checked(ui.chk_gaming); sync_controls_and_apply(ui, "Saved"); }
+                                ID_CHK_GESTURE_ENABLED => {
+                                    ui.settings.gesture_enabled = is_checked(ui.chk_gesture_enabled);
+                                    sync_controls_and_apply(ui, "Saved gesture toggle");
+                                }
+                                ID_CHK_GESTURE_GAMING => {
+                                    ui.settings.gesture_active_while_gaming = is_checked(ui.chk_gesture_gaming);
+                                    sync_controls_and_apply(ui, "Saved gaming gesture setting");
+                                }
+                                ID_CHK_GESTURE_STRICT => {
+                                    ui.settings.gesture_strict_turns = is_checked(ui.chk_gesture_strict);
+                                    sync_controls_and_apply(ui, "Saved strict turns mode");
+                                }
                                 ID_BTN_APPLY_GESTURE => {
+                                    let min_t = read_u32_text(ui.edt_turns_min, ui.settings.gesture_min_turns, 1, 10);
+                                    let mut max_t = read_u32_text(ui.edt_turns_max, ui.settings.gesture_max_turns, 1, 10);
+                                    if max_t < min_t {
+                                        max_t = min_t;
+                                    }
                                     let min_sz = read_u32_text(ui.edt_gesture_min, ui.settings.gesture_min_size_px, 20, 300);
                                     let mut max_sz = read_u32_text(ui.edt_gesture_max, ui.settings.gesture_max_size_px, 80, 1200);
                                     if max_sz < min_sz + 20 {
                                         max_sz = (min_sz + 20).min(1200);
                                     }
                                     let speed = read_u32_text(ui.edt_gesture_speed, ui.settings.gesture_min_speed_px_s, 50, 2000);
+                                    ui.settings.gesture_min_turns = min_t;
+                                    ui.settings.gesture_max_turns = max_t;
                                     ui.settings.gesture_min_size_px = min_sz;
                                     ui.settings.gesture_max_size_px = max_sz;
                                     ui.settings.gesture_min_speed_px_s = speed;
