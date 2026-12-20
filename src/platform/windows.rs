@@ -709,6 +709,7 @@ impl Win32Host {
             self.mixer_mouse_ny,
             self.engine.settings.gaming_mode,
             self.engine.settings.disable_refraction,
+            self.engine.settings.live_blur_mode,
             &self.mixer_apps,
             self.mixer_scroll,
             self.mixer_drag_row,
@@ -732,7 +733,7 @@ impl Win32Host {
             }
         }
 
-        let opacity = self.engine.current_opacity().max(245);
+        let opacity = self.engine.current_opacity();
         self.engine.last_opacity = opacity as i16;
         let screen_dc = GetDC(HWND::default());
         let top_pos = POINT { x: self.win_left, y: self.win_top };

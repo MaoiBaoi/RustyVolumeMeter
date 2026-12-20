@@ -99,6 +99,7 @@ pub fn render_mixer_frame(
     mouse_ny: f32,
     gaming_mode: bool,
     disable_refraction: bool,
+    live_blur_mode: bool,
     apps: &[AppAudioItem],
     scroll_offset: usize,
     active_row: Option<usize>,
@@ -117,10 +118,12 @@ pub fn render_mixer_frame(
     let blurred = if !gaming_mode && bg_src.len() == bg_count {
         let mut tmp = vec![0u32; bg_count];
         let mut dst = vec![0u32; bg_count];
-        box_blur_h(bg_src, &mut tmp, bg_w, bg_h, 11);
-        box_blur_v(&tmp, &mut dst, bg_w, bg_h, 11);
-        box_blur_h(&dst, &mut tmp, bg_w, bg_h, 8);
-        box_blur_v(&tmp, &mut dst, bg_w, bg_h, 8);
+        // Match core/mod.rs exact blur radii (3+2 live blur, 6+4 static blur)
+        let (r1, r2) = if live_blur_mode { (3, 2) } else { (6, 4) };
+        box_blur_h(bg_src, &mut tmp, bg_w, bg_h, r1);
+        box_blur_v(&tmp, &mut dst, bg_w, bg_h, r1);
+        box_blur_h(&dst, &mut tmp, bg_w, bg_h, r2);
+        box_blur_v(&tmp, &mut dst, bg_w, bg_h, r2);
 
         let mut sum = 0.0f32;
         let mut cnt = 0usize;
@@ -136,7 +139,7 @@ pub fn render_mixer_frame(
                 let r = ((px >> 16) & 0xFF) as f32;
                 let g = ((px >> 8) & 0xFF) as f32;
                 let b = (px & 0xFF) as f32;
-                sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+                sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
                 cnt += 1;
             }
         }
@@ -194,9 +197,17 @@ pub fn render_mixer_frame(
             let cov = (0.75 - sd).clamp(0.0, 1.0);
             let inside = (-sd).max(0.0);
 
+            let lens_curve = (1.0 - (inside / 16.0).clamp(0.0, 1.0)).powf(2.1);
+
             let (mut r, mut g, mut b, alpha) = if gaming_mode {
                 (22.0f32, 26.0f32, 34.0f32, 234.0f32)
             } else {
+                // Exact material match to core/mod.rs build_pill_base_cache()
+                let eff_clarity = if live_blur_mode {
+                    0.34 + lens_curve * 0.48
+                } else {
+                    0.06 + lens_curve * 0.56
+                };
                 let edge_bend = if !disable_refraction && inside < 14.0 {
                     let f = 1.0 - inside / 14.0;
                     f * f * 8.0
@@ -204,33 +215,62 @@ pub fn render_mixer_frame(
                     0.0
                 };
                 let dist_len = lx.hypot(ly).max(1.0);
-                let disp_x = (lx / dist_len) * edge_bend;
-                let disp_y = (ly / dist_len) * edge_bend;
-                let bx = ((px + disp_x) as i32 + BG_PAD).clamp(0, bg_w - 1);
-                let by = ((py + disp_y) as i32 + BG_PAD).clamp(0, bg_h - 1);
-                let bg_px = blurred
+                let nx = lx / dist_len;
+                let ny = ly / dist_len;
+                let sx = (px + nx * edge_bend) + BG_PAD as f32;
+                let sy = (py + ny * edge_bend) + BG_PAD as f32;
+                let disp = if disable_refraction { 0.0 } else { lens_curve * 2.2 };
+                let sample = |buf: &[u32], fx: f32, fy: f32| -> (f32, f32, f32) {
+                    let ix = (fx.round() as i32).clamp(0, bg_w - 1);
+                    let iy = (fy.round() as i32).clamp(0, bg_h - 1);
+                    let c = buf[(iy * bg_w + ix) as usize];
+                    (((c >> 16) & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, (c & 0xFF) as f32)
+                };
+                let (br, bg_c, bb) = blurred
                     .as_ref()
-                    .map(|buf| buf[(by * bg_w + bx) as usize])
-                    .unwrap_or(0xFF141820);
-                let br = ((bg_px >> 16) & 0xFF) as f32;
-                let bg_c = ((bg_px >> 8) & 0xFF) as f32;
-                let bb = (bg_px & 0xFF) as f32;
-
-                if light_bg {
+                    .map(|buf| sample(buf, sx, sy))
+                    .unwrap_or((18.0, 22.0, 30.0));
+                let (mut tr, mut tg, mut tb) = if disp <= 0.01 || bg_src.len() != bg_count {
+                    let (sr, sg, sb) = if bg_src.len() == bg_count {
+                        sample(bg_src, sx, sy)
+                    } else {
+                        (br, bg_c, bb)
+                    };
                     (
-                        br * 0.34 + 245.0 * 0.66,
-                        bg_c * 0.34 + 248.0 * 0.66,
-                        bb * 0.34 + 255.0 * 0.66,
-                        236.0,
+                        br + (sr - br) * eff_clarity,
+                        bg_c + (sg - bg_c) * eff_clarity,
+                        bb + (sb - bb) * eff_clarity,
                     )
                 } else {
+                    let (sr_r, _, _) = sample(bg_src, sx + nx * disp, sy + ny * disp);
+                    let (_, sr_g, _) = sample(bg_src, sx, sy);
+                    let (_, _, sr_b) = sample(bg_src, sx - nx * disp, sy - ny * disp);
                     (
-                        br * 0.36 + 10.0 * 0.64,
-                        bg_c * 0.36 + 13.0 * 0.64,
-                        bb * 0.36 + 19.0 * 0.64,
-                        228.0,
+                        br + (sr_r - br) * eff_clarity,
+                        bg_c + (sr_g - bg_c) * eff_clarity,
+                        bb + (sr_b - bb) * eff_clarity,
                     )
+                };
+
+                // Exact 1.15x saturation boost
+                let lum = 0.299 * tr + 0.587 * tg + 0.114 * tb;
+                tr = lum + (tr - lum) * 1.15;
+                tg = lum + (tg - lum) * 1.15;
+                tb = lum + (tb - lum) * 1.15;
+
+                // Exact frost tint & alpha (183/255) from build_pill_base_cache()
+                if light_bg {
+                    let frost = 0.060 * (1.0 - lens_curve * 0.55);
+                    tr = tr * (1.0 - frost) + 255.0 * frost;
+                    tg = tg * (1.0 - frost) + 255.0 * frost;
+                    tb = tb * (1.0 - frost) + 255.0 * frost;
+                } else {
+                    let frost = 0.115 - lens_curve * 0.068;
+                    tr = tr * (1.0 - frost) + 14.0 * frost;
+                    tg = tg * (1.0 - frost) + 16.0 * frost;
+                    tb = tb * (1.0 - frost) + 24.0 * frost;
                 }
+                (tr, tg, tb, 183.0)
             };
 
             if !gaming_mode {
