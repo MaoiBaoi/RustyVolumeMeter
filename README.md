@@ -1,7 +1,7 @@
 <div align="center">
   <h1>RustyVolumeMeter</h1>
   <p>
-    <strong>Ultra-lightweight, interactive LiquidGlass Volume OSD written in pure Rust. Inspired by HyperGlass &amp; built for the RustyFiles community.</strong>
+    <strong>Ultra-lightweight, interactive LiquidGlass Volume OSD written in pure Rust. Inspired by HyperGlass &amp; built for the RustyFiles community, but also usable as standalone.</strong>
   </p>
 </div>
 
