@@ -1271,6 +1271,9 @@ pub fn run_osd_app() {
         RegisterClassExW(&wc);
 
         let mut host = Win32Host::new();
+        if !crate::config::config_file_path().exists() {
+            save_settings(&host.engine.settings);
+        }
         apply_start_with_windows(host.engine.settings.start_with_windows);
         host.init_dib();
 

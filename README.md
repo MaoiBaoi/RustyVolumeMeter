@@ -104,7 +104,7 @@ Generate a test preview render (`docs/preview.png`) on any OS:
 
 ### Install & Package
 
-- **Windows**: Run `packaging\windows\install.ps1` (installs to `%LOCALAPPDATA%\RustyVolumeMeterCross`, adds Start Menu Settings shortcut, registers autostart). Remove anytime with `uninstall.ps1`.
+- **Windows (Portable)**: Extract the ZIP anywhere and run `RustyVolumeMeter.exe`. On first launch it automatically creates `config.toml`, enables **Start with Windows**, and activates **Hide Windows volume OSD**. Open settings anytime via the tray icon or `RustyVolumeMeterSettings.exe`.
 - **Linux**: Run `./packaging/linux/install.sh` (installs binaries to `~/.local/bin`, 512×512 icons to `hicolor`, and `.desktop` launchers).
 - **macOS**: Run `./packaging/macos/package_apps.sh` (builds `RustyVolumeMeter.app` and `RustyVolumeMeter Settings.app` with `.icns` icons).
 
@@ -136,7 +136,6 @@ RustyVolumeMeterSettings --reset --test
 │   ├── preview.png                    # Generated pure-Rust OSD showcase preview
 │   └── VOICEMEETER_INTEGRATION.md     # Drop-in AudioBackend notes for VoiceMeeter
 ├── packaging/
-│   ├── windows/                       # install.ps1 & uninstall.ps1
 │   ├── macos/                         # .app & .icns bundle builder
 │   └── linux/                         # .desktop launchers & hicolor icon installer
 └── src/
