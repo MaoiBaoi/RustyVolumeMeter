@@ -423,6 +423,11 @@ struct Win32Host {
     mixer_last_pill_h: i32,
     mixer_last_refresh_ms: u64,
     mixer_dirty: bool,
+    mixer_capture_wait_ticks: u8,
+    mixer_mouse_nx: f32,
+    mixer_mouse_ny: f32,
+    mixer_target_nx: f32,
+    mixer_target_ny: f32,
     mixer_bg_w: i32,
     mixer_bg_h: i32,
     mixer_pixels: Vec<u32>,
@@ -488,6 +493,11 @@ impl Win32Host {
             mixer_last_pill_h: PILL_H,
             mixer_last_refresh_ms: 0,
             mixer_dirty: false,
+            mixer_capture_wait_ticks: 0,
+            mixer_mouse_nx: 0.0,
+            mixer_mouse_ny: 0.0,
+            mixer_target_nx: 0.0,
+            mixer_target_ny: 0.0,
             mixer_bg_w: MIXER_W + BG_PAD * 2,
             mixer_bg_h: MIXER_MAX_CANVAS_H + BG_PAD * 2,
             mixer_pixels: Vec::new(),
@@ -695,6 +705,8 @@ impl Win32Host {
             self.engine.display_vol,
             self.engine.muted,
             self.engine.pulse,
+            self.mixer_mouse_nx,
+            self.mixer_mouse_ny,
             self.engine.settings.gaming_mode,
             self.engine.settings.disable_refraction,
             &self.mixer_apps,
@@ -777,10 +789,24 @@ impl Win32Host {
             self.engine.fading_out = false;
             self.engine.fade_linear = 1.0;
             self.engine.hold_remaining_ms = 5500.0;
+            self.mixer_mouse_nx = 0.0;
+            self.mixer_mouse_ny = 0.0;
+            self.mixer_target_nx = 0.0;
+            self.mixer_target_ny = 0.0;
             self.ensure_mixer_dib();
-            self.capture_mixer_background();
-            self.mixer_dirty = true;
-            self.present_mixer_frame();
+
+            if !self.engine.settings.live_blur_mode && !self.engine.settings.gaming_mode {
+                // When Live Blur is off (no WDA_EXCLUDEFROMCAPTURE), hide for a few ticks
+                // so DWM removes the old collapsed pill before capturing the clean backdrop.
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.mixer_capture_wait_ticks = 3;
+                self.mixer_dirty = true;
+            } else {
+                self.mixer_capture_wait_ticks = 0;
+                self.capture_mixer_background();
+                self.mixer_dirty = true;
+                self.present_mixer_frame();
+            }
         } else {
             self.mixer_open = false;
             self.mixer_drag_row = None;
@@ -1231,6 +1257,26 @@ unsafe extern "system" fn wnd_proc(
                         if let Some(ref mut host) = *guard {
                             let mixer_active = host.mixer_open || host.mixer_expand_t > 0.01;
                             if mixer_active {
+                                if host.mixer_capture_wait_ticks > 0 {
+                                    host.mixer_capture_wait_ticks -= 1;
+                                    if host.mixer_capture_wait_ticks == 0 {
+                                        host.capture_mixer_background();
+                                        host.mixer_dirty = true;
+                                        host.present_mixer_frame();
+                                        let _ = ShowWindow(host.hwnd, SW_SHOWNOACTIVATE);
+                                    }
+                                    return;
+                                }
+
+                                // Smooth parallax glass sheen tracking cursor inside expanded mixer
+                                let pn_dx = host.mixer_target_nx - host.mixer_mouse_nx;
+                                let pn_dy = host.mixer_target_ny - host.mixer_mouse_ny;
+                                if pn_dx.abs() > 0.004 || pn_dy.abs() > 0.004 {
+                                    host.mixer_mouse_nx += pn_dx * 0.22;
+                                    host.mixer_mouse_ny += pn_dy * 0.22;
+                                    host.mixer_dirty = true;
+                                }
+
                                 let target = if host.mixer_open { 1.0f32 } else { 0.0f32 };
                                 let diff = target - host.mixer_expand_t;
                                 if diff.abs() > 0.008 {
@@ -1594,6 +1640,14 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
                         if host.mixer_open || host.mixer_expand_t > 0.05 {
+                            // Update mouse parallax target inside expanded mixer
+                            let half_w = (PILL_W as f32 * 0.5).max(1.0);
+                            let half_h = (host.mixer_last_pill_h as f32 * 0.5).max(1.0);
+                            let lx = x as f32 - (MIXER_W - PILL_W) as f32 * 0.5 - half_w;
+                            let ly = y as f32 - 20.0 - half_h;
+                            host.mixer_target_nx = (lx / half_w).clamp(-1.0, 1.0);
+                            host.mixer_target_ny = (ly / half_h).clamp(-1.0, 1.0);
+
                             if let Some(slot) = host.mixer_drag_row {
                                 host.engine.hold_remaining_ms = 5500.0;
                                 if slot == 0 {
