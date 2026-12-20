@@ -720,8 +720,73 @@ impl Drop for X11Overlay {
     }
 }
 
+pub(crate) fn apply_start_at_login(enabled: bool) {
+    let autostart_dir = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            std::path::PathBuf::from(xdg).join("autostart")
+        } else if let Some(home) = std::env::var_os("HOME") {
+            std::path::PathBuf::from(home).join(".config").join("autostart")
+        } else {
+            return;
+        }
+    } else if let Some(home) = std::env::var_os("HOME") {
+        std::path::PathBuf::from(home).join(".config").join("autostart")
+    } else {
+        return;
+    };
+    let desktop_path = autostart_dir.join("rustyvolumemeter.desktop");
+    if !enabled {
+        let _ = std::fs::remove_file(&desktop_path);
+        return;
+    }
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let target_exe = cur_exe
+        .parent()
+        .map(|dir| dir.join("RustyVolumeMeter"))
+        .filter(|p| p.exists())
+        .unwrap_or(cur_exe);
+    let _ = std::fs::create_dir_all(&autostart_dir);
+    let content = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=RustyVolumeMeter\n\
+         Comment=Lightweight LiquidGlass Volume OSD\n\
+         Exec=\"{}\"\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n",
+        target_exe.to_string_lossy()
+    );
+    let _ = std::fs::write(&desktop_path, content);
+}
+
+/// Toggles KDE Plasma's native volume OSD via `kwriteconfig6`/`kwriteconfig5` when running on KDE.
+/// Other Linux desktops (GNOME, Sway, Hyprland, i3) are left untouched.
+pub(crate) fn apply_hide_kde_osd(hide: bool) {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if !desktop.to_ascii_lowercase().contains("kde") {
+        return;
+    }
+    let val = if hide { "false" } else { "true" };
+    for tool in ["kwriteconfig6", "kwriteconfig5"] {
+        let ok = Command::new(tool)
+            .args(["--file", "plasmarc", "--group", "OSD", "--key", "Enabled", val])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            break;
+        }
+    }
+}
+
 pub fn run_osd_app() {
     let mut settings = load_settings();
+    apply_start_at_login(settings.start_with_windows);
+    apply_hide_kde_osd(settings.hide_windows_osd);
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         // Pure Wayland prevents global screen backdrop reads; default cleanly to frosted tint fallback
         settings.live_blur_mode = false;
@@ -778,7 +843,10 @@ pub fn run_osd_app() {
         let cfg_stamp = config_modified_stamp();
         if cfg_stamp != last_cfg_stamp {
             last_cfg_stamp = cfg_stamp;
-            engine.apply_settings(load_settings());
+            let new_settings = load_settings();
+            apply_start_at_login(new_settings.start_with_windows);
+            apply_hide_kde_osd(new_settings.hide_windows_osd);
+            engine.apply_settings(new_settings);
             if engine.visible {
                 if let Some(ref mut ov) = overlay {
                     unsafe {

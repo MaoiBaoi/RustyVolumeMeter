@@ -767,8 +767,55 @@ impl MacWindowHost {
     }
 }
 
+pub(crate) fn apply_start_at_login(enabled: bool) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let agents_dir = std::path::PathBuf::from(home).join("Library").join("LaunchAgents");
+    let plist_path = agents_dir.join("com.maoibaoi.rustyvolumemeter.plist");
+    if !enabled {
+        let _ = std::fs::remove_file(&plist_path);
+        return;
+    }
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let target_exe = cur_exe
+        .parent()
+        .map(|dir| dir.join("RustyVolumeMeter"))
+        .filter(|p| p.exists())
+        .unwrap_or(cur_exe);
+    let _ = std::fs::create_dir_all(&agents_dir);
+    let escaped_path = target_exe
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>com.maoibaoi.rustyvolumemeter</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         \t\t<string>{escaped_path}</string>\n\
+         \t</array>\n\
+         \t<key>RunAtLoad</key>\n\
+         \t<true/>\n\
+         \t<key>KeepAlive</key>\n\
+         \t<false/>\n\
+         </dict>\n\
+         </plist>\n"
+    );
+    let _ = std::fs::write(&plist_path, plist);
+}
+
 pub fn run_osd_app() {
-    let mut engine = OsdEngine::new(load_settings());
+    let settings = load_settings();
+    apply_start_at_login(settings.start_with_windows);
+    let mut engine = OsdEngine::new(settings);
     let audio = MacAudioController::new();
     let init_vol = f32::from_bits(audio.shared.latest_vol.load(Ordering::Acquire));
     let init_muted = audio.shared.latest_muted.load(Ordering::Acquire);
@@ -805,7 +852,9 @@ pub fn run_osd_app() {
         let cfg_stamp = config_modified_stamp();
         if cfg_stamp != last_cfg_stamp {
             last_cfg_stamp = cfg_stamp;
-            engine.apply_settings(load_settings());
+            let new_settings = load_settings();
+            apply_start_at_login(new_settings.start_with_windows);
+            engine.apply_settings(new_settings);
             if engine.visible {
                 unsafe {
                     host.capture_backdrop(&mut engine, true);
