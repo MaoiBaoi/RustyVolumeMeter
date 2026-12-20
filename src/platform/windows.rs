@@ -26,6 +26,10 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
@@ -140,6 +144,48 @@ pub fn trigger_osd_test() -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Registers or removes `RustyVolumeMeter.exe` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn apply_start_with_windows(enabled: bool) {
+    let run_key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let value_name = w!("RustyVolumeMeter");
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            run_key,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if status.is_err() || hkey.is_invalid() {
+            return;
+        }
+        if enabled {
+            if let Ok(cur_exe) = std::env::current_exe() {
+                let target_exe = cur_exe
+                    .parent()
+                    .map(|dir| dir.join("RustyVolumeMeter.exe"))
+                    .filter(|p| p.exists())
+                    .unwrap_or(cur_exe);
+                let cmd = format!("\"{}\"", target_exe.display());
+                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                let _ = RegSetValueExW(hkey, value_name, 0, REG_SZ, Some(bytes));
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, value_name);
+        }
+        let _ = RegCloseKey(hkey);
     }
 }
 
@@ -1116,6 +1162,7 @@ pub fn run_osd_app() {
         RegisterClassExW(&wc);
 
         let mut host = Win32Host::new();
+        apply_start_with_windows(host.engine.settings.start_with_windows);
         host.init_dib();
 
         let hwnd = CreateWindowExW(
@@ -1247,6 +1294,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
                         host.engine.apply_settings(new_settings);
+                        apply_start_with_windows(new_settings.start_with_windows);
                         host.gesture.apply_config(
                             new_settings.gesture_min_turns,
                             new_settings.gesture_max_turns,

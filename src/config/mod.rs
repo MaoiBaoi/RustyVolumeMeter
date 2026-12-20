@@ -34,6 +34,7 @@ pub struct AppSettings {
     pub disable_refraction: bool,
     pub gaming_mode: bool,
     pub live_blur_mode: bool,
+    pub start_with_windows: bool,
     pub gesture_enabled: bool,
     pub gesture_active_while_gaming: bool,
     pub gesture_strict_turns: bool,
@@ -52,6 +53,7 @@ impl Default for AppSettings {
             disable_refraction: false,
             gaming_mode: false,
             live_blur_mode: true,
+            start_with_windows: true,
             gesture_enabled: true,
             gesture_active_while_gaming: false,
             gesture_strict_turns: false,
@@ -150,6 +152,9 @@ pub fn load_settings() -> AppSettings {
                 }
                 "gaming_mode" => settings.gaming_mode = parse_bool(v, settings.gaming_mode),
                 "live_blur_mode" => settings.live_blur_mode = parse_bool(v, settings.live_blur_mode),
+                "start_with_windows" => {
+                    settings.start_with_windows = parse_bool(v, settings.start_with_windows)
+                }
                 "gesture_enabled" => {
                     settings.gesture_enabled = parse_bool(v, settings.gesture_enabled)
                 }
@@ -204,6 +209,7 @@ pub fn save_settings(s: &AppSettings) {
          disable_refraction = {}\n\
          gaming_mode = {}\n\
          live_blur_mode = {}\n\
+         start_with_windows = {}\n\
          gesture_enabled = {}\n\
          gesture_active_while_gaming = {}\n\
          gesture_strict_turns = {}\n\
@@ -217,6 +223,7 @@ pub fn save_settings(s: &AppSettings) {
         s.disable_refraction,
         s.gaming_mode,
         s.live_blur_mode,
+        s.start_with_windows,
         s.gesture_enabled,
         s.gesture_active_while_gaming,
         s.gesture_strict_turns,
