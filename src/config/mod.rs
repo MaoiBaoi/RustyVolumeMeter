@@ -3,6 +3,32 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureDirection {
+    Both,
+    LeftOnly,
+    RightOnly,
+}
+
+impl GestureDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GestureDirection::Both => "both",
+            GestureDirection::LeftOnly => "left",
+            GestureDirection::RightOnly => "right",
+        }
+    }
+
+    pub fn parse(val: &str, default: Self) -> Self {
+        match val.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase().as_str() {
+            "both" | "all" | "left_right" => GestureDirection::Both,
+            "left" | "ccw" => GestureDirection::LeftOnly,
+            "right" | "cw" => GestureDirection::RightOnly,
+            _ => default,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppSettings {
     pub use_gpu: bool,
     pub disable_refraction: bool,
@@ -11,6 +37,7 @@ pub struct AppSettings {
     pub gesture_enabled: bool,
     pub gesture_active_while_gaming: bool,
     pub gesture_strict_turns: bool,
+    pub gesture_direction: GestureDirection,
     pub gesture_min_turns: u32,
     pub gesture_max_turns: u32,
     pub gesture_min_size_px: u32,
@@ -28,6 +55,7 @@ impl Default for AppSettings {
             gesture_enabled: true,
             gesture_active_while_gaming: false,
             gesture_strict_turns: false,
+            gesture_direction: GestureDirection::Both,
             gesture_min_turns: 2,
             gesture_max_turns: 3,
             gesture_min_size_px: 42,
@@ -132,6 +160,10 @@ pub fn load_settings() -> AppSettings {
                 "gesture_strict_turns" => {
                     settings.gesture_strict_turns = parse_bool(v, settings.gesture_strict_turns)
                 }
+                "gesture_direction" => {
+                    settings.gesture_direction =
+                        GestureDirection::parse(v, settings.gesture_direction)
+                }
                 "gesture_min_turns" => {
                     settings.gesture_min_turns = parse_u32(v, settings.gesture_min_turns, 1, 10)
                 }
@@ -175,6 +207,7 @@ pub fn save_settings(s: &AppSettings) {
          gesture_enabled = {}\n\
          gesture_active_while_gaming = {}\n\
          gesture_strict_turns = {}\n\
+         gesture_direction = \"{}\"\n\
          gesture_min_turns = {}\n\
          gesture_max_turns = {}\n\
          gesture_min_size_px = {}\n\
@@ -187,6 +220,7 @@ pub fn save_settings(s: &AppSettings) {
         s.gesture_enabled,
         s.gesture_active_while_gaming,
         s.gesture_strict_turns,
+        s.gesture_direction.as_str(),
         s.gesture_min_turns,
         s.gesture_max_turns,
         s.gesture_min_size_px,

@@ -1,5 +1,7 @@
 use std::f32::consts::TAU;
 
+use crate::config::GestureDirection;
+
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     x: f32,
@@ -17,6 +19,7 @@ pub struct CircleGestureDetector {
     pub min_turns: u32,
     pub max_turns: u32,
     pub strict_turns: bool,
+    pub direction_mode: GestureDirection,
     pub min_extent_px: f32,
     pub max_extent_px: f32,
     pub min_speed_px_s: f32,
@@ -48,17 +51,20 @@ impl CircleGestureDetector {
             min_turns: 2,
             max_turns: 3,
             strict_turns: false,
+            direction_mode: GestureDirection::Both,
             min_extent_px: 42.0,
             max_extent_px: 520.0,
             min_speed_px_s: 220.0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_config(
         &mut self,
         min_turns: u32,
         max_turns: u32,
         strict_turns: bool,
+        direction_mode: GestureDirection,
         min_size_px: u32,
         max_size_px: u32,
         min_speed_px_s: u32,
@@ -66,6 +72,7 @@ impl CircleGestureDetector {
         self.min_turns = min_turns.clamp(1, 10);
         self.max_turns = max_turns.clamp(self.min_turns, 10);
         self.strict_turns = strict_turns;
+        self.direction_mode = direction_mode;
         self.min_extent_px = (min_size_px as f32).clamp(20.0, 300.0);
         self.max_extent_px = (max_size_px as f32).max(self.min_extent_px + 20.0).clamp(80.0, 1200.0);
         self.min_speed_px_s = (min_speed_px_s as f32).clamp(50.0, 2000.0);
@@ -204,7 +211,15 @@ impl CircleGestureDetector {
                     && path_len >= min_path_px
                     && speed >= self.min_speed_px_s
                 {
-                    candidate = Some(if net_angle >= 0.0 { 1.0 } else { -1.0 });
+                    let dir = if net_angle >= 0.0 { 1.0 } else { -1.0 };
+                    let dir_ok = match self.direction_mode {
+                        GestureDirection::Both => true,
+                        GestureDirection::LeftOnly => dir < 0.0,
+                        GestureDirection::RightOnly => dir > 0.0,
+                    };
+                    if dir_ok {
+                        candidate = Some(dir);
+                    }
                 }
             }
 
@@ -271,37 +286,37 @@ mod tests {
     #[test]
     fn triggers_on_single_circle_when_configured() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(1, 2, false, 40, 500, 150);
+        det.apply_config(1, 2, false, GestureDirection::Both, 40, 500, 150);
         assert_eq!(feed_circle_dt(&mut det, 1.0, 1.0, 60.0, 60.0, 0, 20), Some(1.0));
     }
 
     #[test]
     fn range_vs_strict_extra_rad_differs() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(2, 3, false, 42, 520, 220);
+        det.apply_config(2, 3, false, GestureDirection::Both, 42, 520, 220);
         assert!((det.max_extra_rad_while_settling() - 1.65 * TAU).abs() < 0.01);
-        det.apply_config(2, 3, true, 42, 520, 220);
+        det.apply_config(2, 3, true, GestureDirection::Both, 42, 520, 220);
         assert!((det.max_extra_rad_while_settling() - 0.65 * TAU).abs() < 0.01);
     }
 
     #[test]
     fn rejects_circle_smaller_than_deadzone() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(2, 3, false, 90, 400, 150);
+        det.apply_config(2, 3, false, GestureDirection::Both, 90, 400, 150);
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 30.0, 30.0, 0, 20), None);
     }
 
     #[test]
     fn rejects_circle_larger_than_max_deadzone() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(2, 3, false, 40, 120, 150);
+        det.apply_config(2, 3, false, GestureDirection::Both, 40, 120, 150);
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 100.0, 100.0, 0, 20), None);
     }
 
     #[test]
     fn rejects_too_slow_circles() {
         let mut det = CircleGestureDetector::new();
-        det.apply_config(2, 3, false, 40, 500, 700);
+        det.apply_config(2, 3, false, GestureDirection::Both, 40, 500, 700);
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 52.0, 52.0, 0, 80), None);
     }
 
@@ -320,5 +335,18 @@ mod tests {
         let mut det = CircleGestureDetector::new();
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 60.0, 60.0, 0, 20), Some(1.0));
         assert_eq!(feed_circle_dt(&mut det, 2.0, 1.0, 60.0, 60.0, 1050, 20), None);
+    }
+
+    #[test]
+    fn direction_filter_left_and_right_only() {
+        let mut left_only = CircleGestureDetector::new();
+        left_only.apply_config(2, 3, false, GestureDirection::LeftOnly, 42, 520, 220);
+        assert_eq!(feed_circle_dt(&mut left_only, 2.0, 1.0, 60.0, 60.0, 0, 20), None);
+        assert_eq!(feed_circle_dt(&mut left_only, 2.0, -1.0, 60.0, 60.0, 2000, 20), Some(-1.0));
+
+        let mut right_only = CircleGestureDetector::new();
+        right_only.apply_config(2, 3, false, GestureDirection::RightOnly, 42, 520, 220);
+        assert_eq!(feed_circle_dt(&mut right_only, 2.0, -1.0, 60.0, 60.0, 0, 20), None);
+        assert_eq!(feed_circle_dt(&mut right_only, 2.0, 1.0, 60.0, 60.0, 2000, 20), Some(1.0));
     }
 }

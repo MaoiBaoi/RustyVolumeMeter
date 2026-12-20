@@ -4,7 +4,7 @@ use crate::core::overlay_ui::{
 };
 use crate::core::{
     box_blur_h, box_blur_v, liquid_caustic_spectrum, render_liquid_glass_capsule_knob,
-    rounded_box_gradient, sd_rounded_box, BAR_H, BAR_X, BAR_Y, BG_PAD, PILL_H, PILL_W, SS,
+    rounded_box_gradient, sd_rounded_box, BAR_H, BAR_W, BAR_X, BAR_Y, BG_PAD, PILL_H, PILL_W, SS,
 };
 
 pub const MAX_VISIBLE_APPS: usize = 4;
@@ -16,7 +16,7 @@ pub const MIXER_DIVIDER_Y: i32 = PILL_H + 5; // relative to pill top (49)
 pub const MIXER_APPS_TOP: i32 = MIXER_DIVIDER_Y + 9; // relative to pill top (58)
 pub const MIXER_PILL_H_EXPANDED: i32 = MIXER_APPS_TOP + (MAX_VISIBLE_APPS as i32) * MIXER_ROW_H + 10; // 220
 pub const MIXER_MAX_CANVAS_H: i32 = MIXER_OY + MIXER_PILL_H_EXPANDED + 18; // 258
-pub const MIXER_BAR_W: i32 = 142;
+pub const MIXER_BAR_W: i32 = BAR_W; // 148 — exact 1:1 match with collapsed pill bar width
 pub const MIXER_SB_TOP: f32 = MIXER_APPS_TOP as f32 + 16.0;
 pub const MIXER_SB_BOTTOM: f32 = MIXER_PILL_H_EXPANDED as f32 - 30.0;
 pub const MIXER_SB_CENTER_X: f32 = PILL_W as f32 - 6.75;
