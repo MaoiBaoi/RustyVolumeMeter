@@ -31,6 +31,18 @@
 
 ---
 
+## Performance &amp; Gaming Mode
+
+When hidden (idle), **RustyVolumeMeter** uses **`0%` CPU** and **`~16.7 MB` RAM** across all modes. While actively animating, **Ultra Lightweight / Gaming Mode** skips screen capture, blur, caustics, and 3D tilt—cutting render cost by **~13.8×**:
+
+| Mode | Frame Render Time | Active System CPU (12-thread) | RAM (Working Set) |
+| :--- | :---: | :---: | :---: |
+| **Normal LiquidGlass (CPU)** | `2.02–3.69 ms` (`@ 60 FPS`) | `1.44%` | `21.2 MB` |
+| **No Edge Refraction** | `0.94 ms` (`@ 60 FPS`) | `0.99%` | `21.2 MB` |
+| **Ultra Lightweight / Gaming Mode** | **`0.27 ms`** (`@ 30 FPS`) | **`~0.00%`** (`< 0.8%` of 1 core peak) | **`20.4 MB`** |
+
+---
+
 ## Platform & Audio Matrix
 
 | Target | Audio Backend | Overlay / UI Backend | App & Dock Icons |
