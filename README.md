@@ -17,10 +17,14 @@
 
 ## App Icons
 
+<div align="center">
+
 | Volume OSD &amp; Tray | Companion Settings App |
 | :---: | :---: |
 | <img src="assets/volumemeter.png" width="84" alt="RustyVolumeMeter Icon" /> | <img src="assets/settings.png" width="84" alt="RustyVolumeMeter Settings Icon" /> |
 | `RustyVolumeMeter` | `RustyVolumeMeterSettings` |
+
+</div>
 
 ---
 
