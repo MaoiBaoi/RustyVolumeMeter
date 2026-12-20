@@ -422,6 +422,7 @@ struct Win32Host {
     mixer_saved_top: Option<i32>,
     mixer_last_pill_h: i32,
     mixer_last_refresh_ms: u64,
+    mixer_last_tick_ms: u64,
     mixer_dirty: bool,
     mixer_capture_wait_ticks: u8,
     mixer_mouse_nx: f32,
@@ -492,6 +493,7 @@ impl Win32Host {
             mixer_saved_top: None,
             mixer_last_pill_h: PILL_H,
             mixer_last_refresh_ms: 0,
+            mixer_last_tick_ms: 0,
             mixer_dirty: false,
             mixer_capture_wait_ticks: 0,
             mixer_mouse_nx: 0.0,
@@ -789,7 +791,8 @@ impl Win32Host {
 
             self.engine.fading_out = false;
             self.engine.fade_linear = 1.0;
-            self.engine.hold_remaining_ms = 5500.0;
+            self.engine.hold_remaining_ms = 3000.0;
+            self.mixer_last_tick_ms = self.engine.elapsed_ms();
             self.mixer_mouse_nx = 0.0;
             self.mixer_mouse_ny = 0.0;
             self.mixer_target_nx = 0.0;
@@ -809,9 +812,11 @@ impl Win32Host {
                 self.present_mixer_frame();
             }
         } else {
-            self.mixer_open = false;
+            // Smoothly fade out the entire expanded card directly (no collapse step needed).
             self.mixer_drag_row = None;
-            self.engine.hold_remaining_ms = 1400.0;
+            self.engine.hold_remaining_ms = 0.0;
+            self.engine.fading_out = true;
+            self.mixer_last_tick_ms = self.engine.elapsed_ms();
             self.mixer_dirty = true;
         }
     }
@@ -1289,8 +1294,17 @@ unsafe extern "system" fn wnd_proc(
                                 }
 
                                 let now_ms = host.engine.elapsed_ms();
+                                let dt_ms = if host.mixer_last_tick_ms == 0 {
+                                    16.0f32
+                                } else {
+                                    (now_ms.saturating_sub(host.mixer_last_tick_ms) as f32).clamp(4.0, 50.0)
+                                };
+                                host.mixer_last_tick_ms = now_ms;
+                                let dt_s = dt_ms / 1000.0;
+
                                 if host.mixer_open
                                     && host.mixer_drag_row.is_none()
+                                    && !host.engine.fading_out
                                     && now_ms.saturating_sub(host.mixer_last_refresh_ms) >= 1500
                                 {
                                     host.mixer_apps = host.mixer.refresh_sessions();
@@ -1310,21 +1324,33 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
 
-                                if !host.mixer_open && host.mixer_expand_t <= 0.01 {
-                                    host.mixer_expand_t = 0.0;
-                                    if let Some(old_top) = host.mixer_saved_top.take() {
-                                        host.win_top = old_top;
-                                    }
-                                    host.engine.frame_dirty = true;
-                                    host.present_frame();
-                                    return;
-                                }
-
-                                if host.mixer_open && host.mixer_drag_row.is_none() {
-                                    host.engine.hold_remaining_ms -= 12.0;
-                                    if host.engine.hold_remaining_ms <= 0.0 {
-                                        host.mixer_open = false;
-                                        host.engine.hold_remaining_ms = 1250.0;
+                                // Auto-hide countdown: 3.0s after right-click, 1.5s after drag/scroll/click.
+                                // Fades out the ENTIRE expanded card directly without needing a 2nd right-click.
+                                if host.mixer_drag_row.is_none() {
+                                    if !host.engine.fading_out {
+                                        host.engine.hold_remaining_ms -= dt_ms;
+                                        if host.engine.hold_remaining_ms <= 0.0 {
+                                            host.engine.fading_out = true;
+                                        }
+                                    } else {
+                                        host.engine.fade_linear =
+                                            (host.engine.fade_linear - dt_s * 3.5).max(0.0);
+                                        host.mixer_dirty = true;
+                                        if host.engine.fade_linear <= 0.001 {
+                                            host.mixer_open = false;
+                                            host.mixer_expand_t = 0.0;
+                                            host.mixer_drag_row = None;
+                                            host.engine.fading_out = false;
+                                            host.engine.visible = false;
+                                            host.engine.timer_running = false;
+                                            host.spawned_by_gesture = false;
+                                            host.gesture_released = false;
+                                            if let Some(old_top) = host.mixer_saved_top.take() {
+                                                host.win_top = old_top;
+                                            }
+                                            need_hide = true;
+                                            return;
+                                        }
                                     }
                                 }
 
@@ -1542,13 +1568,15 @@ unsafe extern "system" fn wnd_proc(
                                 .len()
                                 .saturating_sub(host.mixer_scroll)
                                 .min(MAX_VISIBLE_APPS);
-                            host.engine.fading_out = false;
-                            host.engine.hold_remaining_ms = 5500.0;
                             match hit_test_mixer(x, y, host.mixer_last_pill_h, visible_apps) {
                                 MixerHit::Outside => {
-                                    host.mixer_open = false;
+                                    host.engine.hold_remaining_ms = 0.0;
+                                    host.engine.fading_out = true;
                                 }
                                 MixerHit::RowIcon(0) => {
+                                    host.engine.fading_out = false;
+                                    host.engine.fade_linear = 1.0;
+                                    host.engine.hold_remaining_ms = 1500.0;
                                     if let Some(ref audio) = host.audio {
                                         audio.request_toggle_mute();
                                     }
@@ -1556,6 +1584,9 @@ unsafe extern "system" fn wnd_proc(
                                     host.present_mixer_frame();
                                 }
                                 MixerHit::RowIcon(slot) => {
+                                    host.engine.fading_out = false;
+                                    host.engine.fade_linear = 1.0;
+                                    host.engine.hold_remaining_ms = 1500.0;
                                     let idx = host.mixer_scroll + (slot - 1);
                                     if let Some(app) = host.mixer_apps.get_mut(idx) {
                                         if let Some(next_muted) = host.mixer.toggle_app_mute(app.pid) {
@@ -1566,6 +1597,9 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
                                 MixerHit::RowBar(0) => {
+                                    host.engine.fading_out = false;
+                                    host.engine.fade_linear = 1.0;
+                                    host.engine.hold_remaining_ms = 1500.0;
                                     host.mixer_drag_row = Some(0);
                                     host.engine.is_dragging = true;
                                     let vol = volume_for_mixer_x(x, true);
@@ -1582,6 +1616,9 @@ unsafe extern "system" fn wnd_proc(
                                 MixerHit::RowBar(slot) => {
                                     let idx = host.mixer_scroll + (slot - 1);
                                     if let Some(app) = host.mixer_apps.get_mut(idx) {
+                                        host.engine.fading_out = false;
+                                        host.engine.fade_linear = 1.0;
+                                        host.engine.hold_remaining_ms = 1500.0;
                                         host.mixer_drag_row = Some(slot);
                                         host.engine.is_dragging = true;
                                         let vol = volume_for_mixer_x(x, false);
@@ -1650,7 +1687,9 @@ unsafe extern "system" fn wnd_proc(
                             host.mixer_target_ny = (ly / half_h).clamp(-1.0, 1.0);
 
                             if let Some(slot) = host.mixer_drag_row {
-                                host.engine.hold_remaining_ms = 5500.0;
+                                host.engine.fading_out = false;
+                                host.engine.fade_linear = 1.0;
+                                host.engine.hold_remaining_ms = 1500.0;
                                 if slot == 0 {
                                     let vol = volume_for_mixer_x(x, true);
                                     host.engine.target_vol = vol;
@@ -1672,18 +1711,6 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 host.mixer_dirty = true;
                                 host.present_mixer_frame();
-                            } else {
-                                let visible_apps = host
-                                    .mixer_apps
-                                    .len()
-                                    .saturating_sub(host.mixer_scroll)
-                                    .min(MAX_VISIBLE_APPS);
-                                if hit_test_mixer(x, y, host.mixer_last_pill_h, visible_apps)
-                                    != MixerHit::Outside
-                                {
-                                    host.engine.hold_remaining_ms =
-                                        host.engine.hold_remaining_ms.max(4000.0);
-                                }
                             }
                             return;
                         }
@@ -1720,7 +1747,9 @@ unsafe extern "system" fn wnd_proc(
                             host.engine.is_dragging = false;
                             let was_mixer_drag = host.mixer_drag_row.take().is_some();
                             if was_mixer_drag {
-                                host.engine.hold_remaining_ms = 5000.0;
+                                host.engine.fading_out = false;
+                                host.engine.fade_linear = 1.0;
+                                host.engine.hold_remaining_ms = 1500.0;
                                 host.mixer_dirty = true;
                                 host.present_mixer_frame();
                             } else if host.spawned_by_gesture {
@@ -1766,7 +1795,9 @@ unsafe extern "system" fn wnd_proc(
                                 host.mixer_dirty = true;
                                 host.present_mixer_frame();
                             }
-                            host.engine.hold_remaining_ms = 5500.0;
+                            host.engine.fading_out = false;
+                            host.engine.fade_linear = 1.0;
+                            host.engine.hold_remaining_ms = 1500.0;
                             return;
                         }
 
