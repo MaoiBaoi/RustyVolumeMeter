@@ -1,0 +1,1034 @@
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use windows::core::{implement, w, GUID, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+};
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
+use windows::Win32::Media::Audio::{
+    eMultimedia, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, LoadIconW,
+    LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetProcessDPIAware, SetTimer, SetWindowDisplayAffinity,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_INFORMATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MA_NOACTIVATE, MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE,
+    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SPI_GETWORKAREA,
+    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CAPTURECHANGED,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::config::{load_settings, save_settings};
+use crate::core::{OsdEngine, BAR_W, BAR_X, BG_H, BG_PAD, BG_W, CANVAS_H, CANVAS_W, PILL_H, PILL_W};
+
+const OSD_CLASS: PCWSTR = w!("RustyVolumeMeterCrossOsdWnd");
+const WM_APP_AUDIO: u32 = WM_APP + 1;
+const WM_APP_DEVICE_CHANGED: u32 = WM_APP + 2;
+const WM_APP_TRAY: u32 = WM_APP + 3;
+const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 10;
+const WM_APP_TEST_OSD: u32 = WM_APP + 11;
+
+const TIMER_ANIM_ID: usize = 1;
+const CMD_EXIT: usize = 1001;
+const CMD_TOGGLE_BLUR: usize = 1002;
+const CMD_SETTINGS: usize = 1003;
+
+const SELF_EVENT_CONTEXT: GUID = GUID::from_u128(0x9E2450E8_4F92_4867_8F59_81A746368F12);
+
+pub fn find_osd_window() -> Option<HWND> {
+    unsafe { FindWindowW(OSD_CLASS, None).ok().filter(|h| !h.0.is_null()) }
+}
+
+pub fn notify_osd_settings_changed() -> bool {
+    if let Some(hwnd) = find_osd_window() {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn trigger_osd_test() -> bool {
+    if let Some(hwnd) = find_osd_window() {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_TEST_OSD, WPARAM(0), LPARAM(0));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+struct SharedAudioState {
+    hwnd: AtomicIsize,
+    pending_notify: AtomicBool,
+    latest_vol: AtomicU32,
+    latest_muted: AtomicBool,
+    worker_lock: Mutex<WorkerCmd>,
+    worker_cv: Condvar,
+    endpoint: Mutex<Option<EndpointHolder>>,
+}
+
+struct WorkerCmd {
+    set_vol: Option<f32>,
+    toggle_mute: bool,
+    stop: bool,
+}
+
+struct EndpointHolder(IAudioEndpointVolume);
+unsafe impl Send for EndpointHolder {}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeCallback {
+    shared: Arc<SharedAudioState>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
+    fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        if pnotify.is_null() {
+            return Ok(());
+        }
+        unsafe {
+            let data = &*pnotify;
+            if data.guidEventContext == SELF_EVENT_CONTEXT {
+                return Ok(());
+            }
+            self.shared
+                .latest_vol
+                .store(data.fMasterVolume.to_bits(), Ordering::Release);
+            self.shared
+                .latest_muted
+                .store(data.bMuted.as_bool(), Ordering::Release);
+            if !self.shared.pending_notify.swap(true, Ordering::AcqRel) {
+                let raw_hwnd = self.shared.hwnd.load(Ordering::Acquire);
+                if raw_hwnd != 0 {
+                    let _ = PostMessageW(
+                        HWND(raw_hwnd as *mut c_void),
+                        WM_APP_AUDIO,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceNotificationClient {
+    shared: Arc<SharedAudioState>,
+}
+
+impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender && role == eMultimedia {
+            let raw_hwnd = self.shared.hwnd.load(Ordering::Acquire);
+            if raw_hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw_hwnd as *mut c_void),
+                        WM_APP_DEVICE_CHANGED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+struct AudioController {
+    shared: Arc<SharedAudioState>,
+    enumerator: IMMDeviceEnumerator,
+    endpoint_cb: IAudioEndpointVolumeCallback,
+    notify_client: IMMNotificationClient,
+    registered_endpoint: Option<IAudioEndpointVolume>,
+}
+
+impl AudioController {
+    unsafe fn new(hwnd: HWND) -> windows::core::Result<Self> {
+        let shared = Arc::new(SharedAudioState {
+            hwnd: AtomicIsize::new(hwnd.0 as isize),
+            pending_notify: AtomicBool::new(false),
+            latest_vol: AtomicU32::new(0.5f32.to_bits()),
+            latest_muted: AtomicBool::new(false),
+            worker_lock: Mutex::new(WorkerCmd {
+                set_vol: None,
+                toggle_mute: false,
+                stop: false,
+            }),
+            worker_cv: Condvar::new(),
+            endpoint: Mutex::new(None),
+        });
+
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let notify_client: IMMNotificationClient = DeviceNotificationClient {
+            shared: Arc::clone(&shared),
+        }
+        .into();
+        enumerator.RegisterEndpointNotificationCallback(&notify_client)?;
+
+        let endpoint_cb: IAudioEndpointVolumeCallback = VolumeCallback {
+            shared: Arc::clone(&shared),
+        }
+        .into();
+
+        let worker_shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            loop {
+                let (vol_req, mute_req) = {
+                    let mut guard = worker_shared.worker_lock.lock().unwrap();
+                    while !guard.stop && guard.set_vol.is_none() && !guard.toggle_mute {
+                        guard = worker_shared.worker_cv.wait(guard).unwrap();
+                    }
+                    if guard.stop {
+                        break;
+                    }
+                    let v = guard.set_vol.take();
+                    let m = guard.toggle_mute;
+                    guard.toggle_mute = false;
+                    (v, m)
+                };
+
+                if let Some(v) = vol_req {
+                    let guard = worker_shared.endpoint.lock().unwrap();
+                    if let Some(ref ep) = *guard {
+                        let _ = ep.0.SetMute(false, &SELF_EVENT_CONTEXT);
+                        let _ = ep.0.SetMasterVolumeLevelScalar(v, &SELF_EVENT_CONTEXT);
+                    }
+                }
+                if mute_req {
+                    let guard = worker_shared.endpoint.lock().unwrap();
+                    if let Some(ref ep) = *guard {
+                        if let Ok(muted) = ep.0.GetMute() {
+                            let _ = ep.0.SetMute(!muted.as_bool(), &GUID::zeroed());
+                        }
+                    }
+                }
+            }
+            CoUninitialize();
+        });
+
+        let mut ctrl = Self {
+            shared,
+            enumerator,
+            endpoint_cb,
+            notify_client,
+            registered_endpoint: None,
+        };
+        ctrl.attach_default_endpoint();
+        Ok(ctrl)
+    }
+
+    unsafe fn attach_default_endpoint(&mut self) -> Option<(f32, bool)> {
+        if let Some(old) = self.registered_endpoint.take() {
+            let _ = old.UnregisterControlChangeNotify(&self.endpoint_cb);
+        }
+        *self.shared.endpoint.lock().unwrap() = None;
+
+        let device = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let ep: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        let _ = ep.RegisterControlChangeNotify(&self.endpoint_cb);
+
+        let level = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+        let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+
+        self.registered_endpoint = Some(ep.clone());
+        *self.shared.endpoint.lock().unwrap() = Some(EndpointHolder(ep));
+        Some((level, muted))
+    }
+
+    fn request_set_volume(&self, vol: f32) {
+        let mut g = self.shared.worker_lock.lock().unwrap();
+        g.set_vol = Some(vol.clamp(0.0, 1.0));
+        self.shared.worker_cv.notify_one();
+    }
+
+    fn request_toggle_mute(&self) {
+        let mut g = self.shared.worker_lock.lock().unwrap();
+        g.toggle_mute = true;
+        self.shared.worker_cv.notify_one();
+    }
+}
+
+impl super::AudioBackend for AudioController {
+    fn name(&self) -> &'static str {
+        "Windows CoreAudio (WASAPI)"
+    }
+
+    fn current(&self) -> super::AudioSnapshot {
+        super::AudioSnapshot {
+            volume: f32::from_bits(self.shared.latest_vol.load(Ordering::Acquire)),
+            muted: self.shared.latest_muted.load(Ordering::Acquire),
+        }
+    }
+
+    fn set_volume(&self, volume: f32) {
+        self.request_set_volume(volume);
+    }
+
+    fn toggle_mute(&self) {
+        self.request_toggle_mute();
+    }
+}
+
+impl Drop for AudioController {
+    fn drop(&mut self) {
+        {
+            let mut g = self.shared.worker_lock.lock().unwrap();
+            g.stop = true;
+            self.shared.worker_cv.notify_one();
+        }
+        unsafe {
+            if let Some(ep) = self.registered_endpoint.take() {
+                let _ = ep.UnregisterControlChangeNotify(&self.endpoint_cb);
+            }
+            let _ = self
+                .enumerator
+                .UnregisterEndpointNotificationCallback(&self.notify_client);
+        }
+    }
+}
+
+struct Win32Host {
+    hwnd: HWND,
+    win_left: i32,
+    win_top: i32,
+    engine: OsdEngine,
+    audio: Option<AudioController>,
+    dib_dc: HDC,
+    dib_bmp: HBITMAP,
+    dib_old: HGDIOBJ,
+    dib_bits: *mut u32,
+    bg_dc: HDC,
+    bg_bmp: HBITMAP,
+    bg_old: HGDIOBJ,
+    bg_bits: *mut u32,
+}
+
+impl Win32Host {
+    fn new() -> Self {
+        Self {
+            hwnd: HWND::default(),
+            win_left: 0,
+            win_top: 0,
+            engine: OsdEngine::new(load_settings()),
+            audio: None,
+            dib_dc: HDC::default(),
+            dib_bmp: HBITMAP::default(),
+            dib_old: HGDIOBJ::default(),
+            dib_bits: std::ptr::null_mut(),
+            bg_dc: HDC::default(),
+            bg_bmp: HBITMAP::default(),
+            bg_old: HGDIOBJ::default(),
+            bg_bits: std::ptr::null_mut(),
+        }
+    }
+
+    unsafe fn init_dib(&mut self) {
+        let screen_dc = GetDC(HWND::default());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: CANVAS_W,
+                biHeight: -CANVAS_H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            self.dib_old = SelectObject(mem_dc, bmp);
+            self.dib_dc = mem_dc;
+            self.dib_bmp = bmp;
+            self.dib_bits = bits as *mut u32;
+        }
+
+        let bg_mem_dc = CreateCompatibleDC(screen_dc);
+        let bg_bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: BG_W,
+                biHeight: -BG_H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bg_bits: *mut c_void = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(bg_mem_dc, &bg_bmi, DIB_RGB_COLORS, &mut bg_bits, None, 0) {
+            self.bg_old = SelectObject(bg_mem_dc, bmp);
+            self.bg_dc = bg_mem_dc;
+            self.bg_bmp = bmp;
+            self.bg_bits = bg_bits as *mut u32;
+        }
+        ReleaseDC(HWND::default(), screen_dc);
+    }
+
+    unsafe fn destroy_dib(&mut self) {
+        if !self.dib_dc.is_invalid() {
+            if !self.dib_bmp.is_invalid() {
+                SelectObject(self.dib_dc, self.dib_old);
+                let _ = DeleteObject(self.dib_bmp);
+            }
+            let _ = DeleteDC(self.dib_dc);
+            self.dib_dc = HDC::default();
+            self.dib_bmp = HBITMAP::default();
+            self.dib_bits = std::ptr::null_mut();
+        }
+        if !self.bg_dc.is_invalid() {
+            if !self.bg_bmp.is_invalid() {
+                SelectObject(self.bg_dc, self.bg_old);
+                let _ = DeleteObject(self.bg_bmp);
+            }
+            let _ = DeleteDC(self.bg_dc);
+            self.bg_dc = HDC::default();
+            self.bg_bmp = HBITMAP::default();
+            self.bg_bits = std::ptr::null_mut();
+        }
+    }
+
+    unsafe fn position_window(&mut self) {
+        let mut work = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if ok.is_err() {
+            work.right = GetSystemMetrics(SM_CXSCREEN);
+            work.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+        self.win_left = work.left + (work.right - work.left - CANVAS_W) / 2;
+        self.win_top = work.bottom - CANVAS_H - 16;
+    }
+
+    unsafe fn apply_display_affinity(&self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let exclude = self.engine.settings.live_blur_mode && !self.engine.settings.gaming_mode;
+        let _ = SetWindowDisplayAffinity(
+            self.hwnd,
+            if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+        );
+    }
+
+    unsafe fn capture_background(&mut self, force_rebuild: bool) {
+        if self.engine.settings.gaming_mode || self.bg_dc.is_invalid() || self.bg_bits.is_null() {
+            return;
+        }
+        let screen_dc = GetDC(HWND::default());
+        let _ = BitBlt(
+            self.bg_dc,
+            0,
+            0,
+            BG_W,
+            BG_H,
+            screen_dc,
+            self.win_left - BG_PAD,
+            self.win_top - BG_PAD,
+            SRCCOPY,
+        );
+        ReleaseDC(HWND::default(), screen_dc);
+
+        let count = (BG_W * BG_H) as usize;
+        let slice = std::slice::from_raw_parts(self.bg_bits as *const u32, count);
+        self.engine.update_background_if_changed(slice, force_rebuild);
+    }
+
+    unsafe fn present_frame(&mut self) {
+        if self.hwnd.0.is_null() || self.dib_bits.is_null() {
+            return;
+        }
+        if self.engine.frame_dirty {
+            self.engine.compose_frame_pixels();
+            let count = (CANVAS_W * CANVAS_H) as usize;
+            let dst = std::slice::from_raw_parts_mut(self.dib_bits, count);
+            for (d, &c) in dst.iter_mut().zip(self.engine.out_pixels.iter()) {
+                let a = (c >> 24) & 0xFF;
+                if a == 0 {
+                    *d = 0;
+                } else if a == 255 {
+                    *d = c;
+                } else {
+                    let r = (((c >> 16) & 0xFF) * a + 127) / 255;
+                    let g = (((c >> 8) & 0xFF) * a + 127) / 255;
+                    let b = ((c & 0xFF) * a + 127) / 255;
+                    *d = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+
+        let opacity = self.engine.current_opacity();
+        self.engine.last_opacity = opacity as i16;
+
+        let screen_dc = GetDC(HWND::default());
+        let top_pos = POINT {
+            x: self.win_left,
+            y: self.win_top,
+        };
+        let size = SIZE {
+            cx: CANVAS_W,
+            cy: CANVAS_H,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            self.hwnd,
+            screen_dc,
+            Some(&top_pos),
+            Some(&size),
+            self.dib_dc,
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        ReleaseDC(HWND::default(), screen_dc);
+    }
+
+    unsafe fn trigger_show(&mut self, vol: f32, muted: bool, dir: i32) -> (bool, bool) {
+        let was_visible = self.engine.visible;
+        let (need_show, need_timer) = self.engine.show_volume(vol, muted, dir);
+        if need_show && !was_visible {
+            self.position_window();
+            if !self.engine.settings.gaming_mode {
+                self.capture_background(true);
+            }
+            self.present_frame();
+        }
+        (need_show, need_timer)
+    }
+}
+
+thread_local! {
+    static HOST: RefCell<Option<Win32Host>> = const { RefCell::new(None) };
+}
+
+pub fn run_osd_app() {
+    unsafe {
+        let _ = SetProcessDPIAware();
+
+        let mutex = CreateMutexW(None, true, w!("Local\\RustyVolumeMeterCross_SingleInstance_Mutex"));
+        if mutex.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let res_id = PCWSTR(1 as *const u16);
+        let hicon = LoadImageW(
+            hinstance,
+            res_id,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON).max(32),
+            GetSystemMetrics(SM_CYICON).max(32),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .or_else(|_| LoadIconW(hinstance, res_id))
+        .or_else(|_| LoadIconW(None, IDI_INFORMATION))
+        .unwrap_or_default();
+        let hicon_sm = LoadImageW(
+            hinstance,
+            res_id,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON).max(16),
+            GetSystemMetrics(SM_CYSMICON).max(16),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or(hicon);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            hIcon: hicon,
+            hIconSm: hicon_sm,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: OSD_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let mut host = Win32Host::new();
+        host.init_dib();
+
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            OSD_CLASS,
+            w!("RustyVolumeMeter Cross"),
+            WS_POPUP,
+            0,
+            0,
+            CANVAS_W,
+            CANVAS_H,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(hicon.0 as isize));
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(hicon_sm.0 as isize));
+        host.hwnd = hwnd;
+        let mut init_msg = MSG::default();
+        let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
+        host.apply_display_affinity();
+        host.engine.ensure_gpu_state();
+
+        if let Ok(audio) = AudioController::new(hwnd) {
+            if let Some(ep) = audio.registered_endpoint.as_ref() {
+                let vol = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+                let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                let _ = host.engine.on_external_volume(vol, muted);
+            }
+            host.audio = Some(audio);
+        }
+
+        HOST.with(|cell| {
+            *cell.borrow_mut() = Some(host);
+        });
+
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: hicon_sm,
+            ..Default::default()
+        };
+        let tip: Vec<u16> = "RustyVolumeMeter (active)".encode_utf16().collect();
+        let copy_len = tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        HOST.with(|cell| {
+            if let Some(mut h) = cell.borrow_mut().take() {
+                h.audio = None;
+                h.destroy_dib();
+            }
+        });
+        CoUninitialize();
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_APP_AUDIO => {
+            let mut need_show = false;
+            let mut need_timer = false;
+            let mut timer_ms = 8u32;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        let (vol, muted) = if let Some(ref audio) = host.audio {
+                            audio.shared.pending_notify.store(false, Ordering::Release);
+                            (
+                                f32::from_bits(audio.shared.latest_vol.load(Ordering::Acquire)),
+                                audio.shared.latest_muted.load(Ordering::Acquire),
+                            )
+                        } else {
+                            return;
+                        };
+                        let was_visible = host.engine.visible;
+                        let (s, t) = host.engine.on_external_volume(vol, muted);
+                        if s && !was_visible {
+                            host.position_window();
+                            if !host.engine.settings.gaming_mode {
+                                host.capture_background(true);
+                            }
+                            host.present_frame();
+                        }
+                        need_show = s;
+                        need_timer = t;
+                        if host.engine.settings.gaming_mode {
+                            timer_ms = 33;
+                        }
+                    }
+                }
+            });
+            if need_show {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            if need_timer {
+                let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_CHANGED => {
+            let new_settings = load_settings();
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        host.engine.apply_settings(new_settings);
+                        host.apply_display_affinity();
+                        if host.engine.visible {
+                            if !host.engine.settings.gaming_mode {
+                                host.capture_background(true);
+                            }
+                            host.present_frame();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_TEST_OSD => {
+            let mut need_show = false;
+            let mut need_timer = false;
+            let mut timer_ms = 8u32;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        let (vol, muted) = if host.engine.initialized {
+                            (host.engine.last_vol, host.engine.last_muted)
+                        } else {
+                            (0.64, false)
+                        };
+                        let (s, t) = host.trigger_show(vol, muted, 1);
+                        need_show = s;
+                        need_timer = t;
+                        if host.engine.settings.gaming_mode {
+                            timer_ms = 33;
+                        }
+                    }
+                }
+            });
+            if need_show {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            if need_timer {
+                let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DEVICE_CHANGED => {
+            let mut need_show = false;
+            let mut need_timer = false;
+            let mut timer_ms = 8u32;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        let res = host.audio.as_mut().and_then(|a| a.attach_default_endpoint());
+                        if let Some((vol, muted)) = res {
+                            host.engine.last_vol = vol;
+                            host.engine.last_muted = muted;
+                            let (s, t) = host.trigger_show(vol, muted, 0);
+                            need_show = s;
+                            need_timer = t;
+                            if host.engine.settings.gaming_mode {
+                                timer_ms = 33;
+                            }
+                        }
+                    }
+                }
+            });
+            if need_show {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            if need_timer {
+                let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ANIM_ID {
+                let mut need_hide = false;
+                HOST.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut host) = *guard {
+                            let step = host.engine.step_animation(false);
+                            if step.hide_window {
+                                need_hide = true;
+                            } else {
+                                if step.need_bg_capture {
+                                    host.capture_background(false);
+                                }
+                                if step.need_render {
+                                    host.present_frame();
+                                }
+                            }
+                        }
+                    }
+                });
+                if need_hide {
+                    let _ = KillTimer(hwnd, TIMER_ANIM_ID);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) == 1 {
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut start_capture = false;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        let px = x as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
+                        let py = y as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
+                        if px < -4.0 || px > PILL_W as f32 + 4.0 || py < -4.0 || py > PILL_H as f32 + 4.0 {
+                            return;
+                        }
+                        host.engine.fading_out = false;
+                        host.engine.hold_remaining_ms = 1250.0;
+
+                        if px < BAR_X as f32 - 6.0 {
+                            if let Some(ref audio) = host.audio {
+                                audio.request_toggle_mute();
+                            }
+                            return;
+                        }
+                        if px <= (BAR_X + BAR_W) as f32 + 14.0 {
+                            host.engine.is_dragging = true;
+                            let vol = host.engine.apply_drag_at_client_x(x);
+                            if let Some(ref audio) = host.audio {
+                                audio.request_set_volume(vol);
+                            }
+                            let step = host.engine.step_animation(true);
+                            if step.need_render {
+                                host.present_frame();
+                            }
+                            start_capture = true;
+                        }
+                    }
+                }
+            });
+            if start_capture {
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        if host.engine.is_dragging {
+                            let vol = host.engine.apply_drag_at_client_x(x);
+                            if let Some(ref audio) = host.audio {
+                                audio.request_set_volume(vol);
+                            }
+                            let step = host.engine.step_animation(true);
+                            if step.need_render {
+                                host.present_frame();
+                            }
+                        } else {
+                            let px = x as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
+                            let py = y as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
+                            if px >= 0.0 && px <= PILL_W as f32 && py >= 0.0 && py <= PILL_H as f32 {
+                                host.engine.fading_out = false;
+                                host.engine.hold_remaining_ms =
+                                    host.engine.hold_remaining_ms.max(1000.0);
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let mut stop_capture = false;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        if host.engine.is_dragging {
+                            host.engine.is_dragging = false;
+                            host.engine.hold_remaining_ms = 1250.0;
+                            stop_capture = true;
+                        }
+                    }
+                }
+            });
+            if stop_capture {
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        host.engine.is_dragging = false;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        let vol = host.engine.apply_wheel_delta(wheel_delta > 0);
+                        if let Some(ref audio) = host.audio {
+                            audio.request_set_volume(vol);
+                        }
+                        let step = host.engine.step_animation(true);
+                        if step.need_render {
+                            host.present_frame();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            if lparam.0 as u32 == WM_RBUTTONUP {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut blur_on = false;
+                HOST.with(|cell| {
+                    if let Ok(guard) = cell.try_borrow() {
+                        if let Some(ref host) = *guard {
+                            blur_on = host.engine.settings.live_blur_mode;
+                        }
+                    }
+                });
+                if let Ok(menu) = CreatePopupMenu() {
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings..."));
+                    let blur_flag = MF_STRING | if blur_on { MF_CHECKED } else { MF_UNCHECKED };
+                    let _ = AppendMenuW(
+                        menu,
+                        blur_flag,
+                        CMD_TOGGLE_BLUR,
+                        w!("Live Blur (exclude from capture)"),
+                    );
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Quit"));
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+                    let _ = DestroyMenu(menu);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            if cmd == CMD_EXIT {
+                PostQuitMessage(0);
+            } else if cmd == CMD_SETTINGS {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let settings_exe = dir.join("RustyVolumeMeterSettings.exe");
+                        let _ = std::process::Command::new(settings_exe).spawn();
+                    }
+                }
+            } else if cmd == CMD_TOGGLE_BLUR {
+                HOST.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut host) = *guard {
+                            let mut s = host.engine.settings;
+                            s.live_blur_mode = !s.live_blur_mode;
+                            save_settings(&s);
+                            host.engine.apply_settings(s);
+                            host.apply_display_affinity();
+                            if host.engine.visible {
+                                if s.live_blur_mode {
+                                    host.capture_background(true);
+                                } else {
+                                    host.engine.build_pill_base_cache();
+                                }
+                                host.present_frame();
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

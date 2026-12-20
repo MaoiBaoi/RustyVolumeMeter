@@ -1,0 +1,131 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppSettings {
+    pub use_gpu: bool,
+    pub disable_refraction: bool,
+    pub gaming_mode: bool,
+    pub live_blur_mode: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            use_gpu: false,
+            disable_refraction: false,
+            gaming_mode: false,
+            live_blur_mode: true,
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("RustyVolumeMeterCross");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("RustyVolumeMeterCross");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("RustyVolumeMeterCross");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config").join("RustyVolumeMeterCross");
+        }
+    }
+    std::env::temp_dir().join("RustyVolumeMeterCross")
+}
+
+pub fn config_file_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+pub fn test_trigger_path() -> PathBuf {
+    config_dir().join(".test_trigger")
+}
+
+pub fn config_modified_stamp() -> Option<SystemTime> {
+    fs::metadata(config_file_path())
+        .ok()
+        .and_then(|m| m.modified().ok())
+}
+
+pub fn test_trigger_stamp() -> Option<SystemTime> {
+    fs::metadata(test_trigger_path())
+        .ok()
+        .and_then(|m| m.modified().ok())
+}
+
+fn parse_bool(val: &str, default: bool) -> bool {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => true,
+        "false" | "0" | "no" => false,
+        _ => default,
+    }
+}
+
+pub fn load_settings() -> AppSettings {
+    let mut settings = AppSettings::default();
+    let path = config_file_path();
+    let Ok(contents) = fs::read_to_string(&path) else {
+        return settings;
+    };
+
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "use_gpu" => settings.use_gpu = parse_bool(v, settings.use_gpu),
+                "disable_refraction" => {
+                    settings.disable_refraction = parse_bool(v, settings.disable_refraction)
+                }
+                "gaming_mode" => settings.gaming_mode = parse_bool(v, settings.gaming_mode),
+                "live_blur_mode" => settings.live_blur_mode = parse_bool(v, settings.live_blur_mode),
+                _ => {}
+            }
+        }
+    }
+    settings
+}
+
+pub fn save_settings(s: &AppSettings) {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let toml = format!(
+        "# RustyVolumeMeter Cross-Platform Configuration\n\
+         use_gpu = {}\n\
+         disable_refraction = {}\n\
+         gaming_mode = {}\n\
+         live_blur_mode = {}\n",
+        s.use_gpu, s.disable_refraction, s.gaming_mode, s.live_blur_mode
+    );
+    let _ = fs::write(config_file_path(), toml);
+}
+
+pub fn touch_test_trigger() {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let _ = fs::write(test_trigger_path(), format!("{now_ns}\n"));
+}

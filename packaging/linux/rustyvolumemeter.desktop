@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RustyVolumeMeter
+Comment=LiquidGlass Volume OSD
+Exec=RustyVolumeMeter
+Icon=rustyvolumemeter
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+StartupWMClass=RustyVolumeMeter
+NoDisplay=false

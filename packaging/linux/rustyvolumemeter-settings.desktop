@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustyVolumeMeter Settings
+Comment=Configure RustyVolumeMeter Glass & Performance Options
+Exec=RustyVolumeMeterSettings
+Icon=rustyvolumemeter-settings
+Terminal=false
+Categories=AudioVideo;Settings;Utility;
+StartupWMClass=RustyVolumeMeterSettings

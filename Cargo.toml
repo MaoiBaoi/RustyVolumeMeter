@@ -1,0 +1,52 @@
+[package]
+name = "rustyvolumemeter-cross"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform LiquidGlass Volume OSD designed with core + OS backend abstractions"
+authors = ["MaoiBaoi", "Antigravity (AI Partner in Crime)"]
+license = "MIT"
+repository = "https://github.com/MaoiBaoi/RustyVolumeMeter"
+
+[lib]
+name = "rustyvolumemeter_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "RustyVolumeMeter"
+path = "src/main.rs"
+
+[[bin]]
+name = "RustyVolumeMeterSettings"
+path = "src/settings.rs"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

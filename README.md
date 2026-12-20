@@ -1,0 +1,105 @@
+<div align="center">
+  <img src="assets/volumemeter.png" width="76" alt="RustyVolumeMeter icon" />
+  <img src="assets/settings.png" width="76" alt="RustyVolumeMeter Settings icon" />
+  <h1>RustyVolumeMeter</h1>
+  <p>
+    <strong>Ultra-lightweight, interactive LiquidGlass Volume OSD written in pure Rust — inspired by HyperGlass &amp; built for the RustyFiles community.</strong>
+  </p>
+</div>
+
+<p align="center">
+  <img src="docs/preview.png" alt="RustyVolumeMeter dark and light LiquidGlass preview" width="680" />
+</p>
+
+---
+
+## Why RustyVolumeMeter?
+
+- **Lightweight First**: Pure-Rust renderer and vector UI (`0%` idle CPU, zero WebView/Electron/GDI+ bloat, no external runtime dependencies).
+- **Adaptive LiquidGlass**: Live backdrop blur & edge refraction with chromatic caustics, smooth dark/light background adaptation, and subtle 3D micro-tilt on volume changes.
+- **Interactive Controls**: Drag the glass capsule directly with your mouse, scroll with the wheel over the OSD, or click the speaker icon to toggle mute.
+- **Live-Configurable Companion Settings UI**: Dedicated `RustyVolumeMeterSettings` binary & CLI with live hot-reload via `config.toml`:
+  - **CPU (Default)** vs. **GPU Compute** (Direct3D 11 HLSL on Windows, shared `wgpu`/WGSL shader spec included)
+  - **Remove Edge Refraction Effect** (cleaner minimal frost while keeping slider button color)
+  - **Ultra Lightweight / Gaming Mode** (disables blur, screen capture, caustics & 3D tilt for minimum frame overhead)
+- **Clean Cross-Platform Split**: Pure-Rust `core` engine decoupled from OS audio & overlay backends (`Windows`, `macOS`, `Linux`).
+
+---
+
+## Platform & Audio Matrix
+
+| Target | Audio Backend | Overlay / UI Backend | App & Dock Icons |
+| :--- | :--- | :--- | :--- |
+| **Windows** | WASAPI (`IAudioEndpointVolume`) | Win32 Layered Window + `BitBlt` / D3D11 + Tray | Hybrid DIB+PNG `.ico` + `WM_SETICON` + Tray |
+| **macOS** | CoreAudio (`AudioObject` / Listener) | Borderless `NSWindow` + `CGWindowListCreateImage` + `NSStatusBar` | `.app` Bundle + `AppIcon.icns` + `NSApplication` |
+| **Linux** | PipeWire (`wpctl`) / PulseAudio (`pactl`) | X11 ARGB Compositor Overlay + Wayland Translucent Fallback | EWMH `_NET_WM_ICON` (`c_ulong`) + `.desktop` + 512px PNG |
+
+### VoiceMeeter & Custom Audio Backends
+
+Because VoiceMeeter bypasses the standard Windows master volume endpoint, an optional adapter can be dropped straight behind the shared [`AudioBackend`](src/platform/mod.rs) trait without modifying any rendering, glass physics, or settings code. See [docs/VOICEMEETER_INTEGRATION.md](docs/VOICEMEETER_INTEGRATION.md) for the exact implementation blueprint (`VoicemeeterRemote64.dll` runtime load + bus scalar mapping + fallback).
+
+---
+
+## Quick Start
+
+### Build from Source
+
+```bash
+cargo build --release
+```
+
+Generate a test preview render (`docs/preview.png`) on any OS:
+
+```bash
+./target/release/RustyVolumeMeter --preview docs/preview.png
+```
+
+### Install & Package
+
+- **Windows**: Run `packaging\windows\install.ps1` (installs to `%LOCALAPPDATA%\RustyVolumeMeterCross`, adds Start Menu Settings shortcut, registers autostart). Remove anytime with `uninstall.ps1`.
+- **Linux**: Run `./packaging/linux/install.sh` (installs binaries to `~/.local/bin`, 512×512 icons to `hicolor`, and `.desktop` launchers).
+- **macOS**: Run `./packaging/macos/package_apps.sh` (builds `RustyVolumeMeter.app` and `RustyVolumeMeter Settings.app` with `.icns` icons).
+
+### Settings & CLI Flags
+
+Settings live in your OS standard config directory (`config.toml`) and reload automatically while the OSD is running:
+- Windows: `%APPDATA%\RustyVolumeMeterCross\config.toml`
+- macOS: `~/Library/Application Support/RustyVolumeMeterCross/config.toml`
+- Linux: `~/.config/RustyVolumeMeterCross/config.toml`
+
+You can also automate toggles via CLI:
+
+```bash
+RustyVolumeMeterSettings --no-refraction --test
+RustyVolumeMeterSettings --gaming
+RustyVolumeMeterSettings --reset --test
+```
+
+---
+
+## Repository Layout
+
+```text
+├── .github/workflows/ci-release.yml   # Multi-OS CI & release packaging (Win/macOS/Linux)
+├── assets/                            # Transparent 512x512 PNG & Hybrid DIB+PNG .ico assets
+├── docs/
+│   ├── preview.png                    # Generated pure-Rust OSD showcase preview
+│   └── VOICEMEETER_INTEGRATION.md     # Drop-in AudioBackend notes for VoiceMeeter
+├── packaging/
+│   ├── windows/                       # install.ps1 & uninstall.ps1
+│   ├── macos/                         # .app & .icns bundle builder
+│   └── linux/                         # .desktop launchers & hicolor icon installer
+└── src/
+    ├── config/                        # Cross-platform TOML config & hot-reload triggers
+    ├── core/                          # Platform-free LiquidGlass physics, UI & PNG/ICO codecs
+    ├── gpu/                           # GpuGlassBackend, WGSL shader spec & Windows D3D11
+    └── platform/                      # Windows, macOS & Linux OS/Audio backends
+```
+
+## Credits & License
+
+- **Created by:** [MaoiBaoi](https://github.com/MaoiBaoi)
+- **Partner in Crime (AI Co-Developer):** Antigravity (Google DeepMind)
+- **Inspired by:** HyperGlass & [RustyFiles](https://github.com/gelenmedya)
+
+Released under the [MIT License](LICENSE).
