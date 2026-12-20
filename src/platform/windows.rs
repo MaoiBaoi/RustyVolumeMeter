@@ -989,8 +989,10 @@ impl Win32Host {
         muted: bool,
     ) -> (bool, bool) {
         self.position_window_at_cursor(cursor_x, cursor_y, vol, muted);
-        // Fire the exact same single "hopser" tilt & pulse impulse as a physical volume wheel tick.
+        // Fire the same single "hopser" tilt & pulse impulse as a physical volume wheel tick,
+        // slowed down by 50% for the circle-gesture spawn.
         let (need_show, need_timer) = self.engine.show_volume(vol, muted, 1);
+        self.engine.gesture_hop_active = !self.engine.settings.gaming_mode;
         // Hide after 1.5s if the user doesn't move or click.
         self.engine.hold_remaining_ms = 1500.0;
         self.spawned_by_gesture = true;

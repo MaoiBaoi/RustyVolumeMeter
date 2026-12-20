@@ -93,6 +93,8 @@ pub struct OsdEngine {
     pub orbit_angle: f32,
     pub orbit_velocity: f32,
     pub pulse: f32,
+    /// When true (circle-gesture spawn hop), tilt/orbit/pulse animate at 50% speed.
+    pub gesture_hop_active: bool,
     pub fade_linear: f32,
     pub hold_remaining_ms: f32,
     pub fading_out: bool,
@@ -149,6 +151,7 @@ impl OsdEngine {
             orbit_angle: 0.0,
             orbit_velocity: 0.0,
             pulse: 0.0,
+            gesture_hop_active: false,
             fade_linear: 0.0,
             hold_remaining_ms: 0.0,
             fading_out: false,
@@ -490,6 +493,7 @@ impl OsdEngine {
             self.muted = muted;
         }
 
+        self.gesture_hop_active = false;
         if self.settings.gaming_mode {
             self.bg_luma = 0.20;
             self.target_pitch_deg = 0.0;
@@ -572,7 +576,9 @@ impl OsdEngine {
             }
         }
 
-        let target_decay = (-7.0 * dt).exp();
+        let hop_dt = if self.gesture_hop_active { dt * 0.5 } else { dt };
+
+        let target_decay = (-7.0 * hop_dt).exp();
         self.target_pitch_deg *= target_decay;
         self.target_yaw_deg *= target_decay;
         if self.target_pitch_deg.abs() < 0.02 {
@@ -582,7 +588,7 @@ impl OsdEngine {
             self.target_yaw_deg = 0.0;
         }
 
-        let tilt_lerp = 1.0 - (-16.0 * dt).exp();
+        let tilt_lerp = 1.0 - (-16.0 * hop_dt).exp();
         self.pitch_deg += (self.target_pitch_deg - self.pitch_deg) * tilt_lerp;
         self.yaw_deg += (self.target_yaw_deg - self.yaw_deg) * tilt_lerp;
         if self.pitch_deg.abs() < 0.02 && self.target_pitch_deg == 0.0 {
@@ -592,14 +598,23 @@ impl OsdEngine {
             self.yaw_deg = 0.0;
         }
 
-        self.orbit_angle += self.orbit_velocity * dt;
-        self.orbit_velocity *= (-1.9 * dt).exp();
+        self.orbit_angle += self.orbit_velocity * hop_dt;
+        self.orbit_velocity *= (-1.9 * hop_dt).exp();
         if self.orbit_velocity.abs() < 0.008 {
             self.orbit_velocity = 0.0;
         }
 
         if self.pulse > 0.0 {
-            self.pulse = (self.pulse - dt * 3.8).max(0.0);
+            self.pulse = (self.pulse - hop_dt * 3.8).max(0.0);
+        }
+
+        if self.gesture_hop_active
+            && self.target_pitch_deg == 0.0
+            && self.pitch_deg == 0.0
+            && self.yaw_deg == 0.0
+            && self.pulse == 0.0
+        {
+            self.gesture_hop_active = false;
         }
 
         if (self.display_vol - prev_vol).abs() > 0.0002
