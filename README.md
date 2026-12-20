@@ -1,18 +1,18 @@
 <div align="center">
   <h1>RustyVolumeMeter</h1>
   <p>
-    <strong>Ultra-lightweight, interactive LiquidGlass Volume OSD written in pure Rust — inspired by HyperGlass &amp; built for the RustyFiles community.</strong>
+    <strong>Ultra-lightweight, interactive LiquidGlass Volume OSD written in pure Rust. Inspired by HyperGlass &amp; built for the RustyFiles community.</strong>
   </p>
 </div>
 
 <p align="center">
   <img src="docs/preview.gif" alt="RustyVolumeMeter LiquidGlass OSD animated preview" width="520" /><br />
-  <sub><b>LiquidGlass Mode (Default)</b> — Live backdrop blur, chromatic edge refraction, 3D micro-tilt &amp; mute toggle (adapts to dark &amp; light desktops)</sub>
+  <sub><b>LiquidGlass Mode (Default)</b>: Live backdrop blur, chromatic edge refraction, 3D micro-tilt &amp; mute toggle (adapts to dark &amp; light desktops).</sub>
 </p>
 
 <p align="center">
   <img src="docs/preview_gaming.gif" alt="RustyVolumeMeter Ultra Lightweight Gaming Mode animated preview" width="520" /><br />
-  <sub><b>Ultra Lightweight / Gaming Mode</b> — <code>0.27 ms</code> render time, <code>~0.00%</code> CPU (skips screen capture, blur, caustics &amp; 3D tilt)</sub>
+  <sub><b>Ultra Lightweight / Gaming Mode</b>: <code>0.27 ms</code> render time, <code>~0.00%</code> CPU (skips screen capture, blur, caustics &amp; 3D tilt).</sub>
 </p>
 
 ## App Icons
@@ -43,7 +43,7 @@
 
 ## Performance &amp; Gaming Mode
 
-When hidden (idle), **RustyVolumeMeter** uses **`0%` CPU** and **`~16.7 MB` RAM** across all modes. While actively animating, **Ultra Lightweight / Gaming Mode** skips screen capture, blur, caustics, and 3D tilt—cutting render cost by **~13.8×**:
+When hidden (idle), **RustyVolumeMeter** uses **`0%` CPU** and **`~16.7 MB` RAM** across all modes. While actively animating, **Ultra Lightweight / Gaming Mode** skips screen capture, blur, caustics, and 3D tilt, cutting render cost by **~13.8×**:
 
 | Mode | Frame Render Time | Active System CPU (12-thread) | RAM (Working Set) |
 | :--- | :---: | :---: | :---: |
