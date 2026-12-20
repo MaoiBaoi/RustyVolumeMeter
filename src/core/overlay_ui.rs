@@ -70,7 +70,7 @@ pub fn draw_osd_foreground(
 }
 
 #[inline]
-fn blend_pixel_over(dst: &mut u32, r: f32, g: f32, b: f32, a_norm: f32) {
+pub(crate) fn blend_pixel_over(dst: &mut u32, r: f32, g: f32, b: f32, a_norm: f32) {
     if a_norm <= 0.002 {
         return;
     }
@@ -93,7 +93,7 @@ fn blend_pixel_over(dst: &mut u32, r: f32, g: f32, b: f32, a_norm: f32) {
     *dst = (na << 24) | (nr << 16) | (ng << 8) | nb;
 }
 
-fn draw_rounded_rect_solid(
+pub(crate) fn draw_rounded_rect_solid(
     buf: &mut [u32],
     w: i32,
     h: i32,
@@ -133,7 +133,7 @@ fn draw_rounded_rect_solid(
     }
 }
 
-fn spectrum_gradient_color(t: f32) -> (f32, f32, f32) {
+pub(crate) fn spectrum_gradient_color(t: f32) -> (f32, f32, f32) {
     const STOPS: [(f32, u32); 8] = [
         (0.000, 0xFF12D2FF),
         (0.380, 0xFF1C9EFF),
@@ -163,7 +163,7 @@ fn spectrum_gradient_color(t: f32) -> (f32, f32, f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_spectrum_bar(
+pub(crate) fn draw_spectrum_bar(
     buf: &mut [u32],
     w: i32,
     h: i32,
@@ -293,7 +293,7 @@ fn draw_arc_stroke(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_speaker_icon(
+pub(crate) fn draw_speaker_icon(
     buf: &mut [u32],
     w: i32,
     h: i32,
@@ -375,7 +375,7 @@ fn draw_speaker_icon(
     }
 }
 
-fn draw_vector_text_right(
+pub(crate) fn draw_vector_text_right(
     buf: &mut [u32],
     w: i32,
     h: i32,

@@ -17,6 +17,8 @@ pub trait AudioBackend {
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
+mod windows_mixer;
+#[cfg(target_os = "windows")]
 mod windows_settings;
 
 #[cfg(target_os = "macos")]

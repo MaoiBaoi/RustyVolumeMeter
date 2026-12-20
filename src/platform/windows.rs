@@ -53,9 +53,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{load_settings, save_settings};
 use crate::core::gesture::CircleGestureDetector;
+use crate::core::mixer_ui::{
+    hit_test_mixer, render_mixer_frame, volume_for_mixer_x, AppAudioItem, MixerHit,
+    MAX_VISIBLE_APPS, MIXER_MAX_CANVAS_H, MIXER_W,
+};
 use crate::core::{
     OsdEngine, BAR_H, BAR_W, BAR_X, BAR_Y, BG_H, BG_PAD, BG_W, CANVAS_H, CANVAS_W, PILL_H, PILL_W,
 };
+use super::windows_mixer::WindowsMixer;
 
 const OSD_CLASS: PCWSTR = w!("RustyVolumeMeterCrossOsdWnd");
 const WM_APP_AUDIO: u32 = WM_APP + 1;
@@ -408,6 +413,27 @@ struct Win32Host {
     settle_last_y: i32,
     spawned_by_gesture: bool,
     gesture_released: bool,
+    mixer: WindowsMixer,
+    mixer_open: bool,
+    mixer_expand_t: f32,
+    mixer_apps: Vec<AppAudioItem>,
+    mixer_scroll: usize,
+    mixer_drag_row: Option<usize>,
+    mixer_saved_top: Option<i32>,
+    mixer_last_pill_h: i32,
+    mixer_last_refresh_ms: u64,
+    mixer_dirty: bool,
+    mixer_bg_w: i32,
+    mixer_bg_h: i32,
+    mixer_pixels: Vec<u32>,
+    mixer_dib_dc: HDC,
+    mixer_dib_bmp: HBITMAP,
+    mixer_dib_old: HGDIOBJ,
+    mixer_dib_bits: *mut u32,
+    mixer_bg_dc: HDC,
+    mixer_bg_bmp: HBITMAP,
+    mixer_bg_old: HGDIOBJ,
+    mixer_bg_bits: *mut u32,
     audio: Option<AudioController>,
     dib_dc: HDC,
     dib_bmp: HBITMAP,
@@ -452,6 +478,27 @@ impl Win32Host {
             settle_last_y: 0,
             spawned_by_gesture: false,
             gesture_released: false,
+            mixer: WindowsMixer::new(),
+            mixer_open: false,
+            mixer_expand_t: 0.0,
+            mixer_apps: Vec::new(),
+            mixer_scroll: 0,
+            mixer_drag_row: None,
+            mixer_saved_top: None,
+            mixer_last_pill_h: PILL_H,
+            mixer_last_refresh_ms: 0,
+            mixer_dirty: false,
+            mixer_bg_w: MIXER_W + BG_PAD * 2,
+            mixer_bg_h: MIXER_MAX_CANVAS_H + BG_PAD * 2,
+            mixer_pixels: Vec::new(),
+            mixer_dib_dc: HDC::default(),
+            mixer_dib_bmp: HBITMAP::default(),
+            mixer_dib_old: HGDIOBJ::default(),
+            mixer_dib_bits: std::ptr::null_mut(),
+            mixer_bg_dc: HDC::default(),
+            mixer_bg_bmp: HBITMAP::default(),
+            mixer_bg_old: HGDIOBJ::default(),
+            mixer_bg_bits: std::ptr::null_mut(),
             audio: None,
             dib_dc: HDC::default(),
             dib_bmp: HBITMAP::default(),
@@ -530,6 +577,215 @@ impl Win32Host {
             self.bg_dc = HDC::default();
             self.bg_bmp = HBITMAP::default();
             self.bg_bits = std::ptr::null_mut();
+        }
+        if !self.mixer_dib_dc.is_invalid() {
+            if !self.mixer_dib_bmp.is_invalid() {
+                SelectObject(self.mixer_dib_dc, self.mixer_dib_old);
+                let _ = DeleteObject(self.mixer_dib_bmp);
+            }
+            let _ = DeleteDC(self.mixer_dib_dc);
+            self.mixer_dib_dc = HDC::default();
+            self.mixer_dib_bmp = HBITMAP::default();
+            self.mixer_dib_bits = std::ptr::null_mut();
+        }
+        if !self.mixer_bg_dc.is_invalid() {
+            if !self.mixer_bg_bmp.is_invalid() {
+                SelectObject(self.mixer_bg_dc, self.mixer_bg_old);
+                let _ = DeleteObject(self.mixer_bg_bmp);
+            }
+            let _ = DeleteDC(self.mixer_bg_dc);
+            self.mixer_bg_dc = HDC::default();
+            self.mixer_bg_bmp = HBITMAP::default();
+            self.mixer_bg_bits = std::ptr::null_mut();
+        }
+    }
+
+    unsafe fn ensure_mixer_dib(&mut self) {
+        if !self.mixer_dib_bits.is_null() {
+            return;
+        }
+        let screen_dc = GetDC(HWND::default());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: MIXER_W,
+                biHeight: -MIXER_MAX_CANVAS_H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            self.mixer_dib_old = SelectObject(mem_dc, bmp);
+            self.mixer_dib_dc = mem_dc;
+            self.mixer_dib_bmp = bmp;
+            self.mixer_dib_bits = bits as *mut u32;
+        }
+
+        let bg_mem_dc = CreateCompatibleDC(screen_dc);
+        let bg_bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.mixer_bg_w,
+                biHeight: -self.mixer_bg_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bg_bits: *mut c_void = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(bg_mem_dc, &bg_bmi, DIB_RGB_COLORS, &mut bg_bits, None, 0) {
+            self.mixer_bg_old = SelectObject(bg_mem_dc, bmp);
+            self.mixer_bg_dc = bg_mem_dc;
+            self.mixer_bg_bmp = bmp;
+            self.mixer_bg_bits = bg_bits as *mut u32;
+        }
+        ReleaseDC(HWND::default(), screen_dc);
+        self.mixer_pixels = vec![0u32; (MIXER_W * MIXER_MAX_CANVAS_H) as usize];
+    }
+
+    unsafe fn capture_mixer_background(&mut self) {
+        if self.engine.settings.gaming_mode || self.mixer_bg_dc.is_invalid() || self.mixer_bg_bits.is_null() {
+            return;
+        }
+        let screen_dc = GetDC(HWND::default());
+        let _ = BitBlt(
+            self.mixer_bg_dc,
+            0,
+            0,
+            self.mixer_bg_w,
+            self.mixer_bg_h,
+            screen_dc,
+            self.win_left - BG_PAD,
+            self.win_top - BG_PAD,
+            SRCCOPY,
+        );
+        ReleaseDC(HWND::default(), screen_dc);
+    }
+
+    unsafe fn present_mixer_frame(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        self.ensure_mixer_dib();
+        if self.mixer_dib_bits.is_null() {
+            return;
+        }
+        let bg_slice = if !self.engine.settings.gaming_mode && !self.mixer_bg_bits.is_null() {
+            std::slice::from_raw_parts(
+                self.mixer_bg_bits as *const u32,
+                (self.mixer_bg_w * self.mixer_bg_h) as usize,
+            )
+        } else {
+            &[]
+        };
+
+        let pill_h = render_mixer_frame(
+            &mut self.mixer_pixels,
+            bg_slice,
+            self.mixer_bg_w,
+            self.mixer_bg_h,
+            self.mixer_expand_t,
+            self.engine.display_vol,
+            self.engine.muted,
+            self.engine.pulse,
+            self.engine.settings.gaming_mode,
+            self.engine.settings.disable_refraction,
+            &self.mixer_apps,
+            self.mixer_scroll,
+            self.mixer_drag_row,
+        );
+        self.mixer_last_pill_h = pill_h;
+        self.mixer_dirty = false;
+
+        let count = (MIXER_W * MIXER_MAX_CANVAS_H) as usize;
+        let dst = std::slice::from_raw_parts_mut(self.mixer_dib_bits, count);
+        for (d, &c) in dst.iter_mut().zip(self.mixer_pixels.iter()) {
+            let a = (c >> 24) & 0xFF;
+            if a == 0 {
+                *d = 0;
+            } else if a == 255 {
+                *d = c;
+            } else {
+                let r = (((c >> 16) & 0xFF) * a + 127) / 255;
+                let g = (((c >> 8) & 0xFF) * a + 127) / 255;
+                let b = ((c & 0xFF) * a + 127) / 255;
+                *d = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+
+        let opacity = self.engine.current_opacity().max(245);
+        self.engine.last_opacity = opacity as i16;
+        let screen_dc = GetDC(HWND::default());
+        let top_pos = POINT { x: self.win_left, y: self.win_top };
+        let size = SIZE { cx: MIXER_W, cy: MIXER_MAX_CANVAS_H };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            self.hwnd,
+            screen_dc,
+            Some(&top_pos),
+            Some(&size),
+            self.mixer_dib_dc,
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        ReleaseDC(HWND::default(), screen_dc);
+    }
+
+    unsafe fn toggle_mixer(&mut self) {
+        if !self.mixer_open {
+            self.mixer_open = true;
+            self.gesture_released = false;
+            self.mixer_drag_row = None;
+            self.mixer_apps = self.mixer.refresh_sessions();
+            self.mixer_last_refresh_ms = self.engine.elapsed_ms();
+            let max_scroll = self.mixer_apps.len().saturating_sub(MAX_VISIBLE_APPS);
+            self.mixer_scroll = self.mixer_scroll.min(max_scroll);
+
+            let mut work = RECT::default();
+            let ok = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            if ok.is_err() {
+                work.bottom = GetSystemMetrics(SM_CYSCREEN);
+            }
+            if self.mixer_saved_top.is_none() {
+                self.mixer_saved_top = Some(self.win_top);
+            }
+            let max_top = (work.bottom - MIXER_MAX_CANVAS_H - 8).max(work.top + 8);
+            if self.win_top > max_top {
+                self.win_top = max_top;
+            }
+
+            self.engine.fading_out = false;
+            self.engine.fade_linear = 1.0;
+            self.engine.hold_remaining_ms = 5500.0;
+            self.ensure_mixer_dib();
+            self.capture_mixer_background();
+            self.mixer_dirty = true;
+            self.present_mixer_frame();
+        } else {
+            self.mixer_open = false;
+            self.mixer_drag_row = None;
+            self.engine.hold_remaining_ms = 1400.0;
+            self.mixer_dirty = true;
         }
     }
 
@@ -973,6 +1229,64 @@ unsafe extern "system" fn wnd_proc(
                 HOST.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(ref mut host) = *guard {
+                            let mixer_active = host.mixer_open || host.mixer_expand_t > 0.01;
+                            if mixer_active {
+                                let target = if host.mixer_open { 1.0f32 } else { 0.0f32 };
+                                let diff = target - host.mixer_expand_t;
+                                if diff.abs() > 0.008 {
+                                    host.mixer_expand_t += diff * 0.24;
+                                    host.mixer_dirty = true;
+                                } else {
+                                    host.mixer_expand_t = target;
+                                    host.mixer_dirty = true;
+                                }
+
+                                let now_ms = host.engine.elapsed_ms();
+                                if host.mixer_open
+                                    && host.mixer_drag_row.is_none()
+                                    && now_ms.saturating_sub(host.mixer_last_refresh_ms) >= 1500
+                                {
+                                    host.mixer_apps = host.mixer.refresh_sessions();
+                                    let max_scroll =
+                                        host.mixer_apps.len().saturating_sub(MAX_VISIBLE_APPS);
+                                    host.mixer_scroll = host.mixer_scroll.min(max_scroll);
+                                    host.mixer_last_refresh_ms = now_ms;
+                                    host.mixer_dirty = true;
+                                }
+
+                                let prev_v = host.engine.display_vol;
+                                if host.mixer_drag_row != Some(0) {
+                                    host.engine.display_vol +=
+                                        (host.engine.target_vol - host.engine.display_vol) * 0.25;
+                                    if (host.engine.display_vol - prev_v).abs() > 0.001 {
+                                        host.mixer_dirty = true;
+                                    }
+                                }
+
+                                if !host.mixer_open && host.mixer_expand_t <= 0.01 {
+                                    host.mixer_expand_t = 0.0;
+                                    if let Some(old_top) = host.mixer_saved_top.take() {
+                                        host.win_top = old_top;
+                                    }
+                                    host.engine.frame_dirty = true;
+                                    host.present_frame();
+                                    return;
+                                }
+
+                                if host.mixer_open && host.mixer_drag_row.is_none() {
+                                    host.engine.hold_remaining_ms -= 12.0;
+                                    if host.engine.hold_remaining_ms <= 0.0 {
+                                        host.mixer_open = false;
+                                        host.engine.hold_remaining_ms = 1250.0;
+                                    }
+                                }
+
+                                if host.mixer_dirty {
+                                    host.present_mixer_frame();
+                                }
+                                return;
+                            }
+
                             let step = host.engine.step_animation(false);
                             if step.hide_window {
                                 need_hide = true;
@@ -1133,6 +1447,41 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut ensure_timer = false;
+            let mut timer_ms = 12u32;
+            HOST.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut host) = *guard {
+                        let px = x as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
+                        let py = y as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
+                        let inside_pill = if host.mixer_open || host.mixer_expand_t > 0.01 {
+                            hit_test_mixer(
+                                x,
+                                y,
+                                host.mixer_last_pill_h,
+                                host.mixer_apps.len().saturating_sub(host.mixer_scroll).min(MAX_VISIBLE_APPS),
+                            ) != MixerHit::Outside
+                        } else {
+                            px >= -4.0 && px <= PILL_W as f32 + 4.0 && py >= -4.0 && py <= PILL_H as f32 + 4.0
+                        };
+                        if inside_pill {
+                            host.toggle_mixer();
+                            ensure_timer = true;
+                            if host.engine.settings.gaming_mode {
+                                timer_ms = 24;
+                            }
+                        }
+                    }
+                }
+            });
+            if ensure_timer {
+                let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1140,6 +1489,70 @@ unsafe extern "system" fn wnd_proc(
             HOST.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
+                        if host.mixer_open || host.mixer_expand_t > 0.05 {
+                            let visible_apps = host
+                                .mixer_apps
+                                .len()
+                                .saturating_sub(host.mixer_scroll)
+                                .min(MAX_VISIBLE_APPS);
+                            host.engine.fading_out = false;
+                            host.engine.hold_remaining_ms = 5500.0;
+                            match hit_test_mixer(x, y, host.mixer_last_pill_h, visible_apps) {
+                                MixerHit::Outside => {
+                                    host.mixer_open = false;
+                                }
+                                MixerHit::RowIcon(0) => {
+                                    if let Some(ref audio) = host.audio {
+                                        audio.request_toggle_mute();
+                                    }
+                                    host.mixer_dirty = true;
+                                    host.present_mixer_frame();
+                                }
+                                MixerHit::RowIcon(slot) => {
+                                    let idx = host.mixer_scroll + (slot - 1);
+                                    if let Some(app) = host.mixer_apps.get_mut(idx) {
+                                        if let Some(next_muted) = host.mixer.toggle_app_mute(app.pid) {
+                                            app.muted = next_muted;
+                                            host.mixer_dirty = true;
+                                            host.present_mixer_frame();
+                                        }
+                                    }
+                                }
+                                MixerHit::RowBar(0) => {
+                                    host.mixer_drag_row = Some(0);
+                                    host.engine.is_dragging = true;
+                                    let vol = volume_for_mixer_x(x, true);
+                                    host.engine.target_vol = vol;
+                                    host.engine.display_vol = vol;
+                                    host.engine.muted = false;
+                                    if let Some(ref audio) = host.audio {
+                                        audio.request_set_volume(vol);
+                                    }
+                                    host.mixer_dirty = true;
+                                    host.present_mixer_frame();
+                                    start_capture = true;
+                                }
+                                MixerHit::RowBar(slot) => {
+                                    let idx = host.mixer_scroll + (slot - 1);
+                                    if let Some(app) = host.mixer_apps.get_mut(idx) {
+                                        host.mixer_drag_row = Some(slot);
+                                        host.engine.is_dragging = true;
+                                        let vol = volume_for_mixer_x(x, false);
+                                        app.volume = vol;
+                                        if vol > 0.005 {
+                                            app.muted = false;
+                                        }
+                                        host.mixer.set_app_volume(app.pid, vol);
+                                        host.mixer_dirty = true;
+                                        host.present_mixer_frame();
+                                        start_capture = true;
+                                    }
+                                }
+                                MixerHit::Body => {}
+                            }
+                            return;
+                        }
+
                         let px = x as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
                         let py = y as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
                         if px < -4.0 || px > PILL_W as f32 + 4.0 || py < -4.0 || py > PILL_H as f32 + 4.0 {
@@ -1180,6 +1593,46 @@ unsafe extern "system" fn wnd_proc(
             HOST.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
+                        if host.mixer_open || host.mixer_expand_t > 0.05 {
+                            if let Some(slot) = host.mixer_drag_row {
+                                host.engine.hold_remaining_ms = 5500.0;
+                                if slot == 0 {
+                                    let vol = volume_for_mixer_x(x, true);
+                                    host.engine.target_vol = vol;
+                                    host.engine.display_vol = vol;
+                                    host.engine.muted = false;
+                                    if let Some(ref audio) = host.audio {
+                                        audio.request_set_volume(vol);
+                                    }
+                                } else {
+                                    let idx = host.mixer_scroll + (slot - 1);
+                                    if let Some(app) = host.mixer_apps.get_mut(idx) {
+                                        let vol = volume_for_mixer_x(x, false);
+                                        app.volume = vol;
+                                        if vol > 0.005 {
+                                            app.muted = false;
+                                        }
+                                        host.mixer.set_app_volume(app.pid, vol);
+                                    }
+                                }
+                                host.mixer_dirty = true;
+                                host.present_mixer_frame();
+                            } else {
+                                let visible_apps = host
+                                    .mixer_apps
+                                    .len()
+                                    .saturating_sub(host.mixer_scroll)
+                                    .min(MAX_VISIBLE_APPS);
+                                if hit_test_mixer(x, y, host.mixer_last_pill_h, visible_apps)
+                                    != MixerHit::Outside
+                                {
+                                    host.engine.hold_remaining_ms =
+                                        host.engine.hold_remaining_ms.max(4000.0);
+                                }
+                            }
+                            return;
+                        }
+
                         if host.engine.is_dragging {
                             let vol = host.engine.apply_drag_at_client_x(x);
                             if let Some(ref audio) = host.audio {
@@ -1208,9 +1661,14 @@ unsafe extern "system" fn wnd_proc(
             HOST.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
-                        if host.engine.is_dragging {
+                        if host.engine.is_dragging || host.mixer_drag_row.is_some() {
                             host.engine.is_dragging = false;
-                            if host.spawned_by_gesture {
+                            let was_mixer_drag = host.mixer_drag_row.take().is_some();
+                            if was_mixer_drag {
+                                host.engine.hold_remaining_ms = 5000.0;
+                                host.mixer_dirty = true;
+                                host.present_mixer_frame();
+                            } else if host.spawned_by_gesture {
                                 // ~0.72s hold + ~0.28s fade-out = ~1.0s total after releasing.
                                 host.engine.hold_remaining_ms = 720.0;
                                 host.gesture_released = true;
@@ -1242,6 +1700,21 @@ unsafe extern "system" fn wnd_proc(
             HOST.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
+                        if host.mixer_open || host.mixer_expand_t > 0.05 {
+                            let max_scroll = host.mixer_apps.len().saturating_sub(MAX_VISIBLE_APPS);
+                            if max_scroll > 0 {
+                                if wheel_delta > 0 {
+                                    host.mixer_scroll = host.mixer_scroll.saturating_sub(1);
+                                } else {
+                                    host.mixer_scroll = (host.mixer_scroll + 1).min(max_scroll);
+                                }
+                                host.mixer_dirty = true;
+                                host.present_mixer_frame();
+                            }
+                            host.engine.hold_remaining_ms = 5500.0;
+                            return;
+                        }
+
                         let vol = host.engine.apply_wheel_delta(wheel_delta > 0);
                         if let Some(ref audio) = host.audio {
                             audio.request_set_volume(vol);

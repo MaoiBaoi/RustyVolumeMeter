@@ -1,5 +1,6 @@
 pub mod gesture;
 pub mod ico;
+pub mod mixer_ui;
 pub mod overlay_ui;
 pub mod png;
 

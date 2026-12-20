@@ -1,0 +1,623 @@
+use crate::core::overlay_ui::{
+    blend_pixel_over, draw_rounded_rect_solid, draw_speaker_icon, draw_spectrum_bar,
+    draw_vector_text_right, spectrum_gradient_color,
+};
+use crate::core::{box_blur_h, box_blur_v, liquid_caustic_spectrum, sd_rounded_box, BAR_H, BAR_X, BAR_Y, BG_PAD, PILL_H, PILL_W, SS};
+
+pub const MAX_VISIBLE_APPS: usize = 4;
+pub const MIXER_W: i32 = crate::core::CANVAS_W; // 296
+pub const MIXER_OX: i32 = (MIXER_W - PILL_W) / 2; // 24
+pub const MIXER_OY: i32 = 20;
+pub const MIXER_ROW_H: i32 = 38;
+pub const MIXER_DIVIDER_Y: i32 = PILL_H + 5; // relative to pill top (49)
+pub const MIXER_APPS_TOP: i32 = MIXER_DIVIDER_Y + 9; // relative to pill top (58)
+pub const MIXER_PILL_H_EXPANDED: i32 = MIXER_APPS_TOP + (MAX_VISIBLE_APPS as i32) * MIXER_ROW_H + 10; // 220
+pub const MIXER_MAX_CANVAS_H: i32 = MIXER_OY + MIXER_PILL_H_EXPANDED + 18; // 258
+pub const MIXER_BAR_W: i32 = 142;
+
+#[derive(Clone, Debug)]
+pub struct AppAudioItem {
+    pub pid: u32,
+    pub volume: f32,
+    pub muted: bool,
+    /// Optional straight-alpha ARGB8888 square icon bitmap (`size * size`).
+    pub icon_argb: Option<Vec<u32>>,
+    pub icon_size: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixerHit {
+    Outside,
+    /// Mute icon click on row (`0` = Master, `1..=4` = visible app slot).
+    RowIcon(usize),
+    /// Slider bar/knob drag on row (`0` = Master, `1..=4` = visible app slot).
+    RowBar(usize),
+    /// Anywhere else inside the expanded bubble (scroll wheel works everywhere here).
+    Body,
+}
+
+pub fn hit_test_mixer(
+    client_x: i32,
+    client_y: i32,
+    pill_h: i32,
+    visible_apps: usize,
+) -> MixerHit {
+    let px = client_x as f32 - MIXER_OX as f32;
+    let py = client_y as f32 - MIXER_OY as f32;
+    if px < -2.0 || px > PILL_W as f32 + 2.0 || py < -2.0 || py > pill_h as f32 + 2.0 {
+        return MixerHit::Outside;
+    }
+
+    // Master row (row 0)
+    if py >= 0.0 && py <= PILL_H as f32 {
+        if px < BAR_X as f32 - 4.0 {
+            return MixerHit::RowIcon(0);
+        }
+        if px <= (BAR_X + MIXER_BAR_W) as f32 + 12.0 {
+            return MixerHit::RowBar(0);
+        }
+        return MixerHit::Body;
+    }
+
+    // App rows (1..=visible_apps)
+    if visible_apps > 0 && py >= MIXER_APPS_TOP as f32 {
+        let rel = py - MIXER_APPS_TOP as f32;
+        let idx = (rel / MIXER_ROW_H as f32).floor() as usize;
+        if idx < visible_apps && idx < MAX_VISIBLE_APPS {
+            let row_slot = idx + 1;
+            if px < BAR_X as f32 - 4.0 {
+                return MixerHit::RowIcon(row_slot);
+            }
+            if px <= (BAR_X + MIXER_BAR_W) as f32 + 12.0 {
+                return MixerHit::RowBar(row_slot);
+            }
+        }
+    }
+
+    MixerHit::Body
+}
+
+pub fn volume_for_mixer_x(client_x: i32, is_master: bool) -> f32 {
+    let px = client_x as f32 - MIXER_OX as f32;
+    let cap_w = if is_master { 25.0 } else { 22.0 };
+    let half_cap = cap_w * 0.5;
+    let usable = (MIXER_BAR_W as f32 - cap_w).max(1.0);
+    ((px - BAR_X as f32 - half_cap) / usable).clamp(0.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_mixer_frame(
+    out_pixels: &mut [u32],
+    bg_src: &[u32],
+    bg_w: i32,
+    bg_h: i32,
+    expand_t: f32,
+    master_vol: f32,
+    master_muted: bool,
+    pulse: f32,
+    gaming_mode: bool,
+    disable_refraction: bool,
+    apps: &[AppAudioItem],
+    scroll_offset: usize,
+    active_row: Option<usize>,
+) -> i32 {
+    let t = expand_t.clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let pill_h = (PILL_H as f32 + (MIXER_PILL_H_EXPANDED - PILL_H) as f32 * ease)
+        .round()
+        .clamp(PILL_H as f32, MIXER_PILL_H_EXPANDED as f32) as i32;
+
+    out_pixels.fill(0);
+
+    // Prepare blurred background & estimate luminance
+    let bg_count = (bg_w * bg_h) as usize;
+    let mut bg_luma = 0.25f32;
+    let blurred = if !gaming_mode && bg_src.len() == bg_count {
+        let mut tmp = vec![0u32; bg_count];
+        let mut dst = vec![0u32; bg_count];
+        box_blur_h(bg_src, &mut tmp, bg_w, bg_h, 11);
+        box_blur_v(&tmp, &mut dst, bg_w, bg_h, 11);
+        box_blur_h(&dst, &mut tmp, bg_w, bg_h, 8);
+        box_blur_v(&tmp, &mut dst, bg_w, bg_h, 8);
+
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for yy in (BG_PAD..BG_PAD + pill_h).step_by(6) {
+            if yy >= bg_h {
+                break;
+            }
+            for xx in (BG_PAD..BG_PAD + PILL_W).step_by(6) {
+                if xx >= bg_w {
+                    break;
+                }
+                let px = dst[(yy * bg_w + xx) as usize];
+                let r = ((px >> 16) & 0xFF) as f32;
+                let g = ((px >> 8) & 0xFF) as f32;
+                let b = (px & 0xFF) as f32;
+                sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            bg_luma = sum / cnt as f32;
+        }
+        Some(dst)
+    } else {
+        None
+    };
+
+    let light_bg = bg_luma > 0.52;
+    let pw = PILL_W * SS;
+    let ph = pill_h * SS;
+    let mut pill = vec![0u32; (pw * ph) as usize];
+    let inv_ss = 1.0 / SS as f32;
+    let half_w = PILL_W as f32 * 0.5;
+    let half_h = pill_h as f32 * 0.5;
+    let rad = 22.0f32;
+
+    // 1. Glass surface
+    for y in 0..ph {
+        let py = y as f32 * inv_ss;
+        let row = (y * pw) as usize;
+        for x in 0..pw {
+            let px = x as f32 * inv_ss;
+            let sd = sd_rounded_box(px - half_w, py - half_h, half_w - 0.5, half_h - 0.5, rad);
+            if sd >= 0.75 {
+                continue;
+            }
+            let cov = (0.75 - sd).clamp(0.0, 1.0);
+            let inside = (-sd).max(0.0);
+
+            let (mut r, mut g, mut b, alpha) = if gaming_mode {
+                (22.0f32, 26.0f32, 34.0f32, 232.0f32)
+            } else {
+                let bx = (px as i32 + BG_PAD).clamp(0, bg_w - 1);
+                let by = (py as i32 + BG_PAD).clamp(0, bg_h - 1);
+                let bg_px = blurred
+                    .as_ref()
+                    .map(|buf| buf[(by * bg_w + bx) as usize])
+                    .unwrap_or(0xFF141820);
+                let br = ((bg_px >> 16) & 0xFF) as f32;
+                let bg_c = ((bg_px >> 8) & 0xFF) as f32;
+                let bb = (bg_px & 0xFF) as f32;
+
+                if light_bg {
+                    (
+                        br * 0.34 + 245.0 * 0.66,
+                        bg_c * 0.34 + 248.0 * 0.66,
+                        bb * 0.34 + 255.0 * 0.66,
+                        236.0,
+                    )
+                } else {
+                    (
+                        br * 0.42 + 12.0 * 0.58,
+                        bg_c * 0.42 + 15.0 * 0.58,
+                        bb * 0.42 + 22.0 * 0.58,
+                        232.0,
+                    )
+                }
+            };
+
+            // Subtle top glass sheen & crisp rim highlight
+            if !gaming_mode {
+                let v_norm = (py / pill_h as f32).clamp(0.0, 1.0);
+                let sheen = (1.0 - v_norm * 3.2).max(0.0) * if light_bg { 14.0 } else { 18.0 };
+                r += sheen;
+                g += sheen;
+                b += sheen * 1.1;
+
+                if !disable_refraction && inside < 4.5 {
+                    let edge_f = (1.0 - inside / 4.5).powf(1.8);
+                    let ang = (py - half_h).atan2(px - half_w);
+                    let (sr, sg, sb) = liquid_caustic_spectrum(ang * 0.35 + 0.5);
+                    let cs = edge_f * if light_bg { 20.0 } else { 32.0 };
+                    r += sr * cs;
+                    g += sg * cs;
+                    b += sb * cs * 1.1;
+                }
+
+                // Crisp 1px outer glass rim
+                if inside < 1.25 {
+                    let rim = (1.0 - inside / 1.25) * if light_bg { 0.48 } else { 0.36 };
+                    let rr = if light_bg { 255.0 } else { 225.0 };
+                    let rg = if light_bg { 255.0 } else { 236.0 };
+                    let rb = 255.0;
+                    r = r * (1.0 - rim) + rr * rim;
+                    g = g * (1.0 - rim) + rg * rim;
+                    b = b * (1.0 - rim) + rb * rim;
+                }
+            } else if inside < 1.1 {
+                let rim = (1.0 - inside / 1.1) * 0.22;
+                r = r * (1.0 - rim) + 180.0 * rim;
+                g = g * (1.0 - rim) + 200.0 * rim;
+                b = b * (1.0 - rim) + 235.0 * rim;
+            }
+
+            let ia = (alpha * cov).round().clamp(0.0, 255.0) as u32;
+            let ir = r.round().clamp(0.0, 255.0) as u32;
+            let ig = g.round().clamp(0.0, 255.0) as u32;
+            let ib = b.round().clamp(0.0, 255.0) as u32;
+            pill[row + x as usize] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+        }
+    }
+
+    let fg_color: u32 = if light_bg && !gaming_mode { 0xE416181E } else { 0xF0F6F8FF };
+    let track_color: u32 = if light_bg && !gaming_mode { 0x26000000 } else { 0x34FFFFFF };
+    let divider_color: u32 = if light_bg && !gaming_mode { 0x22000000 } else { 0x26FFFFFF };
+
+    // 2. Master System Sound row
+    let master_fill = if master_muted { 0.0 } else { master_vol.clamp(0.0, 1.0) };
+    let m_cap_w = 25.0 + pulse * 1.0;
+    let m_cap_h = 15.0 + pulse * 0.5;
+    let m_cap_cx = BAR_X as f32 + m_cap_w * 0.5 + (MIXER_BAR_W as f32 - m_cap_w) * master_fill;
+    let m_cap_cy = BAR_Y as f32 + BAR_H as f32 * 0.5;
+    let m_fill_w = if master_fill <= 0.004 {
+        0
+    } else {
+        ((m_cap_cx + m_cap_w * 0.5 - 1.5) - BAR_X as f32).round().min(MIXER_BAR_W as f32) as i32
+    };
+
+    draw_speaker_icon(
+        &mut pill,
+        pw,
+        ph,
+        15.0,
+        13.0,
+        master_muted || master_vol <= 0.001,
+        master_vol,
+        if active_row == Some(0) { 0.6 } else { pulse },
+        fg_color,
+    );
+    draw_rounded_rect_solid(
+        &mut pill,
+        pw,
+        ph,
+        BAR_X as f32,
+        BAR_Y as f32,
+        MIXER_BAR_W as f32,
+        BAR_H as f32,
+        BAR_H as f32 * 0.5,
+        track_color,
+    );
+    if m_fill_w > 0 {
+        draw_spectrum_bar(
+            &mut pill,
+            pw,
+            ph,
+            BAR_X as f32,
+            BAR_Y as f32,
+            m_fill_w.max(BAR_H) as f32,
+            BAR_H as f32,
+            BAR_H as f32 * 0.5,
+            BAR_X as f32,
+            (BAR_X + MIXER_BAR_W) as f32,
+        );
+    }
+    if !master_muted {
+        draw_capsule_knob(
+            &mut pill,
+            pw,
+            ph,
+            m_cap_cx,
+            m_cap_cy,
+            m_cap_w,
+            m_cap_h,
+            master_fill,
+            light_bg && !gaming_mode,
+        );
+    }
+    let m_label = if master_muted {
+        "Mute".to_string()
+    } else {
+        format!("{}", (master_vol.clamp(0.0, 1.0) * 100.0).round() as i32)
+    };
+    draw_vector_text_right(
+        &mut pill,
+        pw,
+        ph,
+        &m_label,
+        (PILL_W - 18) as f32,
+        PILL_H as f32 * 0.5,
+        fg_color,
+    );
+
+    // 3. Subtle divider + up to 4 visible app rows (clipped by pill_h during expand animation)
+    if pill_h > MIXER_DIVIDER_Y + 4 {
+        draw_rounded_rect_solid(
+            &mut pill,
+            pw,
+            ph,
+            16.0,
+            MIXER_DIVIDER_Y as f32,
+            (PILL_W - 32) as f32,
+            1.0,
+            0.5,
+            divider_color,
+        );
+    }
+
+    let max_scroll = apps.len().saturating_sub(MAX_VISIBLE_APPS);
+    let scroll = scroll_offset.min(max_scroll);
+
+    for (slot, app) in apps.iter().skip(scroll).take(MAX_VISIBLE_APPS).enumerate() {
+        let row_top = MIXER_APPS_TOP + (slot as i32) * MIXER_ROW_H;
+        if row_top + 14 >= pill_h {
+            break;
+        }
+        let row_cy = row_top as f32 + MIXER_ROW_H as f32 * 0.5;
+        let bar_y = row_cy - BAR_H as f32 * 0.5;
+
+        // App icon (no text label!) or fallback speaker icon
+        if let Some(ref icon) = app.icon_argb {
+            let dim = if app.muted { 0.42 } else { 1.0 };
+            draw_app_icon(
+                &mut pill,
+                pw,
+                ph,
+                14.0,
+                row_cy - 10.0,
+                20.0,
+                icon,
+                app.icon_size,
+                dim,
+            );
+            if app.muted {
+                // Crisp subtle mute dot/cross corner indicator
+                draw_rounded_rect_solid(&mut pill, pw, ph, 27.0, row_cy + 3.0, 8.0, 8.0, 4.0, 0xE8F53B45);
+                draw_rounded_rect_solid(&mut pill, pw, ph, 29.0, row_cy + 6.3, 4.0, 1.4, 0.7, 0xFFFFFFFF);
+            }
+        } else {
+            draw_speaker_icon(
+                &mut pill,
+                pw,
+                ph,
+                15.0,
+                row_cy - 9.0,
+                app.muted || app.volume <= 0.001,
+                app.volume,
+                0.0,
+                fg_color,
+            );
+        }
+
+        let fill = if app.muted { 0.0 } else { app.volume.clamp(0.0, 1.0) };
+        let cap_w = if active_row == Some(slot + 1) { 23.0 } else { 22.0 };
+        let cap_h = if active_row == Some(slot + 1) { 14.5 } else { 13.5 };
+        let cap_cx = BAR_X as f32 + cap_w * 0.5 + (MIXER_BAR_W as f32 - cap_w) * fill;
+        let fill_w = if fill <= 0.004 {
+            0
+        } else {
+            ((cap_cx + cap_w * 0.5 - 1.5) - BAR_X as f32).round().min(MIXER_BAR_W as f32) as i32
+        };
+
+        draw_rounded_rect_solid(
+            &mut pill,
+            pw,
+            ph,
+            BAR_X as f32,
+            bar_y,
+            MIXER_BAR_W as f32,
+            BAR_H as f32,
+            BAR_H as f32 * 0.5,
+            track_color,
+        );
+        if fill_w > 0 {
+            draw_spectrum_bar(
+                &mut pill,
+                pw,
+                ph,
+                BAR_X as f32,
+                bar_y,
+                fill_w.max(BAR_H) as f32,
+                BAR_H as f32,
+                BAR_H as f32 * 0.5,
+                BAR_X as f32,
+                (BAR_X + MIXER_BAR_W) as f32,
+            );
+        }
+        if !app.muted {
+            draw_capsule_knob(
+                &mut pill,
+                pw,
+                ph,
+                cap_cx,
+                row_cy,
+                cap_w,
+                cap_h,
+                fill,
+                light_bg && !gaming_mode,
+            );
+        }
+
+        let label = if app.muted {
+            "Mute".to_string()
+        } else {
+            format!("{}", (app.volume.clamp(0.0, 1.0) * 100.0).round() as i32)
+        };
+        draw_vector_text_right(
+            &mut pill,
+            pw,
+            ph,
+            &label,
+            (PILL_W - 18) as f32,
+            row_cy,
+            fg_color,
+        );
+    }
+
+    // 4. Right-edge scrollbar indicator when more than 4 apps exist
+    if apps.len() > MAX_VISIBLE_APPS && pill_h > MIXER_APPS_TOP + 36 {
+        let track_top = MIXER_APPS_TOP as f32 + 6.0;
+        let track_h = (MIXER_PILL_H_EXPANDED - MIXER_APPS_TOP - 18) as f32;
+        let track_x = (PILL_W - 8) as f32;
+        let sb_track_col: u32 = if light_bg && !gaming_mode { 0x1A000000 } else { 0x1EFFFFFF };
+        let sb_thumb_col: u32 = if light_bg && !gaming_mode { 0x6A202430 } else { 0x8CE6ECF8 };
+        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, track_top, 3.0, track_h, 1.5, sb_track_col);
+
+        let ratio = (MAX_VISIBLE_APPS as f32 / apps.len() as f32).clamp(0.18, 1.0);
+        let thumb_h = (track_h * ratio).max(20.0);
+        let travel = (track_h - thumb_h).max(0.0);
+        let pos_frac = if max_scroll > 0 { scroll as f32 / max_scroll as f32 } else { 0.0 };
+        let thumb_y = track_top + travel * pos_frac;
+        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, thumb_y, 3.0, thumb_h, 1.5, sb_thumb_col);
+    }
+
+    // 5. Downsample 2x SS pill into out_pixels at (MIXER_OX, MIXER_OY)
+    for y in 0..pill_h {
+        let sy = (y * SS) as usize;
+        let dy = MIXER_OY + y;
+        if dy < 0 || dy >= MIXER_MAX_CANVAS_H {
+            continue;
+        }
+        let dst_row = (dy * MIXER_W) as usize;
+        for x in 0..PILL_W {
+            let sx = (x * SS) as usize;
+            let c00 = pill[sy * pw as usize + sx];
+            let c10 = pill[sy * pw as usize + sx + 1];
+            let c01 = pill[(sy + 1) * pw as usize + sx];
+            let c11 = pill[(sy + 1) * pw as usize + sx + 1];
+            let a = (((c00 >> 24) & 0xFF) + ((c10 >> 24) & 0xFF) + ((c01 >> 24) & 0xFF) + ((c11 >> 24) & 0xFF) + 2) >> 2;
+            let r = (((c00 >> 16) & 0xFF) + ((c10 >> 16) & 0xFF) + ((c01 >> 16) & 0xFF) + ((c11 >> 16) & 0xFF) + 2) >> 2;
+            let g = (((c00 >> 8) & 0xFF) + ((c10 >> 8) & 0xFF) + ((c01 >> 8) & 0xFF) + ((c11 >> 8) & 0xFF) + 2) >> 2;
+            let b = ((c00 & 0xFF) + (c10 & 0xFF) + (c01 & 0xFF) + (c11 & 0xFF) + 2) >> 2;
+            out_pixels[dst_row + (MIXER_OX + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    pill_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_capsule_knob(
+    buf: &mut [u32],
+    w: i32,
+    h: i32,
+    cx: f32,
+    cy: f32,
+    kw: f32,
+    kh: f32,
+    fill_ratio: f32,
+    light_bg: bool,
+) {
+    let hw = kw * 0.5;
+    let hh = kh * 0.5;
+    let rad = hh;
+    let (cr, cg, cb) = spectrum_gradient_color(fill_ratio);
+    let inv_ss = 1.0 / SS as f32;
+    let min_x = (((cx - hw - 2.0) * SS as f32).floor() as i32).max(0);
+    let max_x = (((cx + hw + 2.0) * SS as f32).ceil() as i32).min(w - 1);
+    let min_y = (((cy - hh - 2.0) * SS as f32).floor() as i32).max(0);
+    let max_y = (((cy + hh + 2.0) * SS as f32).ceil() as i32).min(h - 1);
+
+    for y in min_y..=max_y {
+        let py = y as f32 * inv_ss;
+        let row = (y * w) as usize;
+        for x in min_x..=max_x {
+            let px = x as f32 * inv_ss;
+            let sd = sd_rounded_box(px - cx, py - cy, hw, hh, rad);
+            if sd < 0.65 {
+                let cov = (0.65 - sd).clamp(0.0, 1.0);
+                let inside = (-sd).max(0.0);
+                let t_x = ((px - (cx - hw)) / kw).clamp(0.0, 1.0);
+                let (lr, lg, lb) = spectrum_gradient_color((fill_ratio - 0.14 + t_x * 0.22).clamp(0.0, 1.0));
+                let mut r = cr * 0.45 + lr * 0.55;
+                let mut g = cg * 0.45 + lg * 0.55;
+                let mut b = cb * 0.45 + lb * 0.55;
+                // Flat subtle specular sheen + white glass border
+                let sheen = (1.0 - ((py - (cy - hh)) / kh).clamp(0.0, 1.0)) * 28.0;
+                r += sheen;
+                g += sheen;
+                b += sheen;
+                if inside < 1.15 {
+                    let rim = (1.0 - inside / 1.15) * if light_bg { 0.85 } else { 0.92 };
+                    r = r * (1.0 - rim) + 255.0 * rim;
+                    g = g * (1.0 - rim) + 255.0 * rim;
+                    b = b * (1.0 - rim) + 255.0 * rim;
+                }
+                blend_pixel_over(&mut buf[row + x as usize], r, g, b, cov);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_app_icon(
+    buf: &mut [u32],
+    w: i32,
+    h: i32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_sz: f32,
+    icon_argb: &[u32],
+    icon_sz: u32,
+    opacity: f32,
+) {
+    if icon_sz == 0 || icon_argb.len() < (icon_sz * icon_sz) as usize {
+        return;
+    }
+    let min_x = ((dst_x * SS as f32).floor() as i32).max(0);
+    let max_x = (((dst_x + dst_sz) * SS as f32).ceil() as i32).min(w - 1);
+    let min_y = ((dst_y * SS as f32).floor() as i32).max(0);
+    let max_y = (((dst_y + dst_sz) * SS as f32).ceil() as i32).min(h - 1);
+    let inv_ss = 1.0 / SS as f32;
+    let isz = icon_sz as i32;
+
+    for y in min_y..=max_y {
+        let py = y as f32 * inv_ss;
+        let v = ((py - dst_y) / dst_sz).clamp(0.0, 0.999) * (icon_sz - 1) as f32;
+        let y0 = (v.floor() as i32).clamp(0, isz - 1);
+        let y1 = (y0 + 1).min(isz - 1);
+        let fy = v - y0 as f32;
+        let row = (y * w) as usize;
+        for x in min_x..=max_x {
+            let px = x as f32 * inv_ss;
+            let u = ((px - dst_x) / dst_sz).clamp(0.0, 0.999) * (icon_sz - 1) as f32;
+            let x0 = (u.floor() as i32).clamp(0, isz - 1);
+            let x1 = (x0 + 1).min(isz - 1);
+            let fx = u - x0 as f32;
+
+            let c00 = icon_argb[(y0 * isz + x0) as usize];
+            let c10 = icon_argb[(y0 * isz + x1) as usize];
+            let c01 = icon_argb[(y1 * isz + x0) as usize];
+            let c11 = icon_argb[(y1 * isz + x1) as usize];
+
+            let lerp_ch = |shift: u32| -> f32 {
+                let v00 = ((c00 >> shift) & 0xFF) as f32;
+                let v10 = ((c10 >> shift) & 0xFF) as f32;
+                let v01 = ((c01 >> shift) & 0xFF) as f32;
+                let v11 = ((c11 >> shift) & 0xFF) as f32;
+                let top = v00 + (v10 - v00) * fx;
+                let bot = v01 + (v11 - v01) * fx;
+                top + (bot - top) * fy
+            };
+            let a = (lerp_ch(24) / 255.0) * opacity;
+            if a > 0.01 {
+                blend_pixel_over(&mut buf[row + x as usize], lerp_ch(16), lerp_ch(8), lerp_ch(0), a);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_master_and_apps() {
+        let h = MIXER_PILL_H_EXPANDED;
+        assert_eq!(hit_test_mixer(0, 0, h, 4), MixerHit::Outside);
+        assert_eq!(hit_test_mixer(MIXER_OX + 20, MIXER_OY + 20, h, 4), MixerHit::RowIcon(0));
+        assert_eq!(hit_test_mixer(MIXER_OX + 100, MIXER_OY + 20, h, 4), MixerHit::RowBar(0));
+        let row1_y = MIXER_OY + MIXER_APPS_TOP + 10;
+        let row4_y = MIXER_OY + MIXER_APPS_TOP + MIXER_ROW_H * 3 + 10;
+        assert_eq!(hit_test_mixer(MIXER_OX + 20, row1_y, h, 4), MixerHit::RowIcon(1));
+        assert_eq!(hit_test_mixer(MIXER_OX + 100, row4_y, h, 4), MixerHit::RowBar(4));
+        assert_eq!(hit_test_mixer(MIXER_OX + PILL_W - 10, row1_y, h, 4), MixerHit::Body);
+    }
+
+    #[test]
+    fn volume_mapping_clamps_cleanly() {
+        assert!((volume_for_mixer_x(MIXER_OX, false) - 0.0).abs() < 1e-4);
+        assert!((volume_for_mixer_x(MIXER_OX + PILL_W, false) - 1.0).abs() < 1e-4);
+    }
+}
