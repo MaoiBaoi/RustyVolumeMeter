@@ -27,7 +27,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
     NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -430,6 +432,9 @@ struct Win32Host {
     mixer_target_nx: f32,
     mixer_target_ny: f32,
     mixer_anchor_mouse_pos: Option<(i32, i32)>,
+    mixer_orbit_anchor_xy: Option<(i32, i32)>,
+    outside_lbtn_was_down: bool,
+    outside_rbtn_was_down: bool,
     mixer_bg_w: i32,
     mixer_bg_h: i32,
     mixer_pixels: Vec<u32>,
@@ -502,6 +507,9 @@ impl Win32Host {
             mixer_target_nx: 0.0,
             mixer_target_ny: 0.0,
             mixer_anchor_mouse_pos: None,
+            mixer_orbit_anchor_xy: None,
+            outside_lbtn_was_down: false,
+            outside_rbtn_was_down: false,
             mixer_bg_w: MIXER_W + BG_PAD * 2,
             mixer_bg_h: MIXER_MAX_CANVAS_H + BG_PAD * 2,
             mixer_pixels: Vec::new(),
@@ -711,6 +719,7 @@ impl Win32Host {
             self.engine.pulse,
             self.mixer_mouse_nx,
             self.mixer_mouse_ny,
+            self.engine.orbit_angle,
             self.engine.settings.gaming_mode,
             self.engine.settings.disable_refraction,
             self.engine.settings.live_blur_mode,
@@ -800,6 +809,7 @@ impl Win32Host {
             self.mixer_mouse_ny = 0.0;
             self.mixer_target_nx = 0.0;
             self.mixer_target_ny = 0.0;
+            self.mixer_orbit_anchor_xy = None;
             self.ensure_mixer_dib();
 
             if !self.engine.settings.live_blur_mode && !self.engine.settings.gaming_mode {
@@ -979,22 +989,63 @@ impl Win32Host {
         muted: bool,
     ) -> (bool, bool) {
         self.position_window_at_cursor(cursor_x, cursor_y, vol, muted);
-        self.engine.pitch_deg = 0.0;
-        self.engine.yaw_deg = 0.0;
-        self.engine.target_pitch_deg = 0.0;
-        self.engine.target_yaw_deg = 0.0;
-        self.engine.pulse = 0.0;
-        let (need_show, need_timer) = self.engine.show_volume(vol, muted, 0);
-        // Keep the OSD around slightly longer after a gesture spawn so it's easy to grab & drag.
-        self.engine.hold_remaining_ms = 2400.0;
+        // Fire the exact same single "hopser" tilt & pulse impulse as a physical volume wheel tick.
+        let (need_show, need_timer) = self.engine.show_volume(vol, muted, 1);
+        // Hide after 1.5s if the user doesn't move or click.
+        self.engine.hold_remaining_ms = 1500.0;
         self.spawned_by_gesture = true;
         self.gesture_released = false;
+        // Seed button states so a button held during the circle doesn't trigger immediate dismiss.
+        self.outside_lbtn_was_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        self.outside_rbtn_was_down = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
         self.engine.frame_dirty = true;
         if !self.engine.settings.gaming_mode {
             self.capture_background(true);
         }
         self.present_frame();
         (need_show, need_timer)
+    }
+
+    unsafe fn check_outside_click_dismiss(&mut self) {
+        let l_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let r_down = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let l_edge = l_down && !self.outside_lbtn_was_down;
+        let r_edge = r_down && !self.outside_rbtn_was_down;
+        self.outside_lbtn_was_down = l_down;
+        self.outside_rbtn_was_down = r_down;
+
+        if !self.spawned_by_gesture || !self.engine.visible || self.engine.fading_out {
+            return;
+        }
+        if !l_edge && !r_edge {
+            return;
+        }
+        let mut pt = POINT::default();
+        let mut rc = RECT::default();
+        if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.hwnd, &mut rc).is_err() {
+            return;
+        }
+        let lx = pt.x - rc.left;
+        let ly = pt.y - rc.top;
+        let inside = if self.mixer_open || self.mixer_expand_t > 0.01 {
+            let visible_apps = self
+                .mixer_apps
+                .len()
+                .saturating_sub(self.mixer_scroll)
+                .min(MAX_VISIBLE_APPS);
+            hit_test_mixer(lx, ly, self.mixer_last_pill_h, visible_apps) != MixerHit::Outside
+        } else {
+            let px = lx as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
+            let py = ly as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
+            px >= -4.0 && px <= PILL_W as f32 + 4.0 && py >= -4.0 && py <= PILL_H as f32 + 4.0
+        };
+        if !inside {
+            self.mixer_drag_row = None;
+            self.engine.hold_remaining_ms = 0.0;
+            self.engine.fading_out = true;
+            self.gesture_released = true;
+            self.mixer_anchor_mouse_pos = None;
+        }
     }
 }
 
@@ -1265,6 +1316,7 @@ unsafe extern "system" fn wnd_proc(
                 HOST.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(ref mut host) = *guard {
+                            host.check_outside_click_dismiss();
                             let mixer_active = host.mixer_open || host.mixer_expand_t > 0.01;
                             if mixer_active {
                                 if host.mixer_capture_wait_ticks > 0 {
@@ -1306,6 +1358,16 @@ unsafe extern "system" fn wnd_proc(
                                 host.mixer_last_tick_ms = now_ms;
                                 let dt_s = dt_ms / 1000.0;
 
+                                // Continue any residual caustic orbit velocity smoothly from the pill.
+                                if host.engine.orbit_velocity.abs() > 0.008 {
+                                    host.engine.orbit_angle += host.engine.orbit_velocity * dt_s;
+                                    host.engine.orbit_velocity *= (-1.9 * dt_s).exp();
+                                    if host.engine.orbit_velocity.abs() < 0.008 {
+                                        host.engine.orbit_velocity = 0.0;
+                                    }
+                                    host.mixer_dirty = true;
+                                }
+
                                 if host.mixer_open
                                     && host.mixer_drag_row.is_none()
                                     && !host.engine.fading_out
@@ -1328,7 +1390,7 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
 
-                                // Auto-hide countdown: 1.5s idle (after open or action), 3.0s on mouse move without click.
+                                // Auto-hide countdown: 1.5s idle (after open or action), 2.0s on mouse move without click.
                                 // Fades out the ENTIRE expanded card directly without needing a 2nd right-click.
                                 if host.mixer_drag_row.is_none() {
                                     if !host.engine.fading_out {
@@ -1366,6 +1428,8 @@ unsafe extern "system" fn wnd_proc(
 
                             let step = host.engine.step_animation(false);
                             if step.hide_window {
+                                host.spawned_by_gesture = false;
+                                host.gesture_released = false;
                                 need_hide = true;
                             } else {
                                 if step.need_bg_capture {
@@ -1686,13 +1750,19 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
                         if host.mixer_open || host.mixer_expand_t > 0.05 {
-                            // Update mouse parallax target inside expanded mixer
+                            // Relative parallax from the cursor spot where the mixer opened so the
+                            // reflection angle never jumps when switching from pill to box.
                             let half_w = (PILL_W as f32 * 0.5).max(1.0);
                             let half_h = (host.mixer_last_pill_h as f32 * 0.5).max(1.0);
-                            let lx = x as f32 - (MIXER_W - PILL_W) as f32 * 0.5 - half_w;
-                            let ly = y as f32 - 20.0 - half_h;
-                            host.mixer_target_nx = (lx / half_w).clamp(-1.0, 1.0);
-                            host.mixer_target_ny = (ly / half_h).clamp(-1.0, 1.0);
+                            let (ax, ay) = match host.mixer_orbit_anchor_xy {
+                                Some(pos) => pos,
+                                None => {
+                                    host.mixer_orbit_anchor_xy = Some((x, y));
+                                    (x, y)
+                                }
+                            };
+                            host.mixer_target_nx = ((x - ax) as f32 / half_w * 0.65).clamp(-0.9, 0.9);
+                            host.mixer_target_ny = ((y - ay) as f32 / half_h * 0.65).clamp(-0.9, 0.9);
 
                             if let Some(slot) = host.mixer_drag_row {
                                 host.engine.fading_out = false;
@@ -1721,7 +1791,7 @@ unsafe extern "system" fn wnd_proc(
                                 host.mixer_dirty = true;
                                 host.present_mixer_frame();
                             } else if host.mixer_open && !host.engine.fading_out {
-                                // Moving the mouse without clicking extends the auto-hide timer to 3.0s.
+                                // Moving the mouse without clicking extends the auto-hide timer to 2.0s.
                                 let moved_dist = match host.mixer_anchor_mouse_pos {
                                     Some((ax, ay)) => (x - ax).abs() + (y - ay).abs(),
                                     None => {
@@ -1731,7 +1801,7 @@ unsafe extern "system" fn wnd_proc(
                                 };
                                 if moved_dist > 4 {
                                     host.mixer_anchor_mouse_pos = Some((x, y));
-                                    host.engine.hold_remaining_ms = 3000.0;
+                                    host.engine.hold_remaining_ms = 2000.0;
                                 }
                             }
                             return;

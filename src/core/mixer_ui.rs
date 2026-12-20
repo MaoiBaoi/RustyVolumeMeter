@@ -100,6 +100,7 @@ pub fn render_mixer_frame(
     pulse: f32,
     mouse_nx: f32,
     mouse_ny: f32,
+    base_orbit: f32,
     gaming_mode: bool,
     disable_refraction: bool,
     live_blur_mode: bool,
@@ -166,8 +167,9 @@ pub fn render_mixer_frame(
     let half_h = pill_h as f32 * 0.5;
     let rad = 22.0f32;
 
-    // Exact LiquidGlass rim/caustic shader driven by mouse parallax inside the expanded bubble
-    let orbit = mouse_nx * 0.90 + mouse_ny * 0.55;
+    // Exact LiquidGlass rim/caustic shader anchored to the pill's orbit angle so switching
+    // between collapsed pill and expanded mixer never jumps the light reflection.
+    let orbit = base_orbit + mouse_nx * 0.90 + mouse_ny * 0.55;
     let (sin_o, cos_o) = orbit.sin_cos();
     let (sin_2o, cos_2o) = (2.0 * orbit).sin_cos();
     let (sin_3o, cos_3o) = (3.0 * orbit).sin_cos();
@@ -182,9 +184,9 @@ pub fn render_mixer_frame(
     let hot_scale = if disable_refraction {
         0.0
     } else if light_bg {
-        50.0
+        52.0
     } else {
-        82.0
+        86.0
     };
     let rim_scale = if light_bg { 125.0 } else { 148.0 };
 
