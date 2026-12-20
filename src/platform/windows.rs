@@ -353,6 +353,12 @@ struct Win32Host {
     win_top: i32,
     engine: OsdEngine,
     gesture: CircleGestureDetector,
+    pending_spawn: bool,
+    pending_since_ms: u64,
+    settle_prev_tick_ms: u64,
+    settle_still_ms: u64,
+    settle_last_x: i32,
+    settle_last_y: i32,
     audio: Option<AudioController>,
     dib_dc: HDC,
     dib_bmp: HBITMAP,
@@ -372,6 +378,12 @@ impl Win32Host {
             win_top: 0,
             engine: OsdEngine::new(load_settings()),
             gesture: CircleGestureDetector::new(),
+            pending_spawn: false,
+            pending_since_ms: 0,
+            settle_prev_tick_ms: 0,
+            settle_still_ms: 0,
+            settle_last_x: 0,
+            settle_last_y: 0,
             audio: None,
             dib_dc: HDC::default(),
             dib_bmp: HBITMAP::default(),
@@ -605,9 +617,14 @@ impl Win32Host {
         muted: bool,
     ) -> (bool, bool) {
         self.position_window_at_cursor(cursor_x, cursor_y, vol, muted);
+        self.engine.pitch_deg = 0.0;
+        self.engine.yaw_deg = 0.0;
+        self.engine.target_pitch_deg = 0.0;
+        self.engine.target_yaw_deg = 0.0;
+        self.engine.pulse = 0.0;
         let (need_show, need_timer) = self.engine.show_volume(vol, muted, 0);
         // Keep the OSD around slightly longer after a gesture spawn so it's easy to grab & drag.
-        self.engine.hold_remaining_ms = 2200.0;
+        self.engine.hold_remaining_ms = 2400.0;
         self.engine.frame_dirty = true;
         if !self.engine.settings.gaming_mode {
             self.capture_background(true);
@@ -901,22 +918,49 @@ unsafe extern "system" fn wnd_proc(
                             if let Some(ref mut host) = *guard {
                                 if host.engine.is_dragging {
                                     host.gesture.reset();
+                                    host.pending_spawn = false;
                                     return;
                                 }
                                 let now_ms = host.engine.elapsed_ms();
-                                if host.gesture.push(pt.x as f32, pt.y as f32, now_ms) {
-                                    let (vol, muted) = if host.engine.initialized {
-                                        (host.engine.last_vol, host.engine.last_muted)
+                                if host.pending_spawn {
+                                    let dt_ms = now_ms.saturating_sub(host.settle_prev_tick_ms);
+                                    host.settle_prev_tick_ms = now_ms;
+                                    let dx = (pt.x - host.settle_last_x) as f32;
+                                    let dy = (pt.y - host.settle_last_y) as f32;
+                                    if dx.hypot(dy) <= 6.0 {
+                                        host.settle_still_ms += dt_ms;
                                     } else {
-                                        (host.engine.display_vol, host.engine.muted)
-                                    };
-                                    let (s, t) =
-                                        host.trigger_show_at_cursor(pt.x, pt.y, vol, muted);
-                                    need_show = s;
-                                    need_timer = t;
-                                    if host.engine.settings.gaming_mode {
-                                        timer_ms = 33;
+                                        host.settle_still_ms = 0;
+                                        host.settle_last_x = pt.x;
+                                        host.settle_last_y = pt.y;
                                     }
+                                    let timed_out =
+                                        now_ms.saturating_sub(host.pending_since_ms) >= 850;
+                                    if host.settle_still_ms >= 150 || timed_out {
+                                        host.pending_spawn = false;
+                                        host.gesture.reset();
+                                        let (vol, muted) = if host.engine.initialized {
+                                            (host.engine.last_vol, host.engine.last_muted)
+                                        } else {
+                                            (host.engine.display_vol, host.engine.muted)
+                                        };
+                                        let (s, t) =
+                                            host.trigger_show_at_cursor(pt.x, pt.y, vol, muted);
+                                        need_show = s;
+                                        need_timer = t;
+                                        if host.engine.settings.gaming_mode {
+                                            timer_ms = 33;
+                                        }
+                                    }
+                                } else if host.gesture.push(pt.x as f32, pt.y as f32, now_ms) {
+                                    // Gesture detected: wait until the user stops wobbling/moving
+                                    // before popping the OSD directly under the resting cursor.
+                                    host.pending_spawn = true;
+                                    host.pending_since_ms = now_ms;
+                                    host.settle_prev_tick_ms = now_ms;
+                                    host.settle_still_ms = 0;
+                                    host.settle_last_x = pt.x;
+                                    host.settle_last_y = pt.y;
                                 }
                             }
                         }
