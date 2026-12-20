@@ -1291,69 +1291,41 @@ impl OsdEngine {
     }
 }
 
-/// Renders a platform-independent preview PNG showing both dark (64%) and light (100%)
-/// backdrops with pure-Rust LiquidGlass rendering.
+/// Renders a clean, studio-neutral preview PNG showing only the finished
+/// LiquidGlass Volume OSD over smooth dark (64%) and light (100%) surfaces.
 pub fn render_preview_to_file(out_path: &str, settings: AppSettings) -> std::io::Result<()> {
-    let w = 720i32;
-    let h = 420i32;
+    let w = 480i32;
+    let h = 240i32;
     let mut scene = vec![0xFF00_0000u32; (w * h) as usize];
 
     for y in 0..h {
+        let fx_center = |x: i32| -> f32 {
+            let dx = (x as f32 / w as f32 - 0.5) * 2.0;
+            (1.0 - dx * dx * 0.35).clamp(0.65, 1.0)
+        };
         for x in 0..w {
             let idx = (y * w + x) as usize;
+            let vig = fx_center(x);
             if y < h / 2 {
-                // Dark studio backdrop with colored ambient orbs + grid
-                let fx = x as f32 / w as f32;
+                // Clean dark studio slate gradient (no grid or distracting blobs)
                 let fy = y as f32 / (h / 2) as f32;
-                let mut r = 14.0 + (34.0 - 14.0) * (fx * 0.5 + fy * 0.5);
-                let mut g = 17.0 + (20.0 - 17.0) * (fx * 0.5 + fy * 0.5);
-                let mut b = 28.0 + (44.0 - 28.0) * (fx * 0.5 + fy * 0.5);
-
-                for &(cx, cy, rad, cr, cg, cb, alpha) in &[
-                    (275.0f32, 100.0f32, 95.0f32, 28.0f32, 128.0f32, 255.0f32, 0.68f32),
-                    (460.0, 115.0, 100.0, 235.0, 92.0, 68.0, 0.60),
-                    (355.0, 145.0, 90.0, 36.0, 205.0, 175.0, 0.47),
-                ] {
-                    let dx = x as f32 - cx;
-                    let dy = y as f32 - cy;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    if d < rad {
-                        let falloff = (1.0 - d / rad).powf(0.45) * alpha;
-                        r = r * (1.0 - falloff) + cr * falloff;
-                        g = g * (1.0 - falloff) + cg * falloff;
-                        b = b * (1.0 - falloff) + cb * falloff;
-                    }
-                }
-                if x % 22 == 0 || y % 22 == 0 {
-                    r = r * 0.87 + 255.0 * 0.13;
-                    g = g * 0.87 + 255.0 * 0.13;
-                    b = b * 0.87 + 255.0 * 0.13;
-                }
+                let r = (20.0 + 7.0 * fy) * vig;
+                let g = (23.0 + 8.0 * fy) * vig;
+                let b = (31.0 + 10.0 * fy) * vig;
                 scene[idx] = 0xFF00_0000
-                    | ((r.clamp(0.0, 255.0) as u32) << 16)
-                    | ((g.clamp(0.0, 255.0) as u32) << 8)
-                    | (b.clamp(0.0, 255.0) as u32);
+                    | ((r.round().clamp(0.0, 255.0) as u32) << 16)
+                    | ((g.round().clamp(0.0, 255.0) as u32) << 8)
+                    | (b.round().clamp(0.0, 255.0) as u32);
             } else {
-                // Light backdrop with grid & multi-color stripe behind the pill
-                let mut r = 228.0f32;
-                let mut g = 232.0f32;
-                let mut b = 240.0f32;
-                if x % 22 == 0 || (y - h / 2) % 22 == 0 {
-                    r *= 0.91;
-                    g *= 0.91;
-                    b *= 0.91;
-                }
-                let stripe_y = h * 3 / 4;
-                if (y - stripe_y).abs() <= 7 && (190..=530).contains(&x) {
-                    let t = (x - 190) as f32 / 340.0;
-                    r = 255.0 * (0.2 + 0.8 * t);
-                    g = 140.0 + 80.0 * (t * 3.14).sin();
-                    b = 255.0 * (1.0 - t);
-                }
+                // Clean soft light surface gradient (no grid or stripe)
+                let fy = (y - h / 2) as f32 / (h / 2) as f32;
+                let r = 232.0 + 11.0 * fy * vig;
+                let g = 236.0 + 10.0 * fy * vig;
+                let b = 244.0 + 8.0 * fy * vig;
                 scene[idx] = 0xFF00_0000
-                    | ((r as u32) << 16)
-                    | ((g as u32) << 8)
-                    | (b as u32);
+                    | ((r.round().clamp(0.0, 255.0) as u32) << 16)
+                    | ((g.round().clamp(0.0, 255.0) as u32) << 8)
+                    | (b.round().clamp(0.0, 255.0) as u32);
             }
         }
     }
@@ -1362,7 +1334,7 @@ pub fn render_preview_to_file(out_path: &str, settings: AppSettings) -> std::io:
     let cap_x = (w - BG_W) / 2;
     let mut src = vec![0u32; (BG_W * BG_H) as usize];
 
-    // Top sample: 64% on dark
+    // Top panel: Dark mode 64%
     let cap_y1 = (h / 4) - BG_H / 2;
     for yy in 0..BG_H {
         let srow = ((cap_y1 + yy) * w + cap_x) as usize;
@@ -1372,13 +1344,13 @@ pub fn render_preview_to_file(out_path: &str, settings: AppSettings) -> std::io:
     engine.set_background_from_pixels(&src);
     engine.display_vol = 0.64;
     engine.target_vol = 0.64;
-    engine.pitch_deg = 12.5;
-    engine.yaw_deg = 6.5;
-    engine.pulse = 0.75;
+    engine.pitch_deg = 0.0;
+    engine.yaw_deg = 0.0;
+    engine.pulse = 0.0;
     engine.compose_frame_pixels();
     blend_osd_over_scene(&mut scene, w, (w - CANVAS_W) / 2, (h / 4) - CANVAS_H / 2, &engine.out_pixels);
 
-    // Bottom sample: 100% on light
+    // Bottom panel: Light mode 100%
     let cap_y2 = (h * 3 / 4) - BG_H / 2;
     for yy in 0..BG_H {
         let srow = ((cap_y2 + yy) * w + cap_x) as usize;
@@ -1388,9 +1360,9 @@ pub fn render_preview_to_file(out_path: &str, settings: AppSettings) -> std::io:
     engine.set_background_from_pixels(&src);
     engine.display_vol = 1.00;
     engine.target_vol = 1.00;
-    engine.pitch_deg = -12.5;
-    engine.yaw_deg = -6.5;
-    engine.pulse = 0.6;
+    engine.pitch_deg = 0.0;
+    engine.yaw_deg = 0.0;
+    engine.pulse = 0.0;
     engine.compose_frame_pixels();
     blend_osd_over_scene(&mut scene, w, (w - CANVAS_W) / 2, (h * 3 / 4) - CANVAS_H / 2, &engine.out_pixels);
 

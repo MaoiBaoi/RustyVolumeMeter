@@ -1,6 +1,4 @@
 <div align="center">
-  <img src="assets/volumemeter.png" width="76" alt="RustyVolumeMeter icon" />
-  <img src="assets/settings.png" width="76" alt="RustyVolumeMeter Settings icon" />
   <h1>RustyVolumeMeter</h1>
   <p>
     <strong>Ultra-lightweight, interactive LiquidGlass Volume OSD written in pure Rust — inspired by HyperGlass &amp; built for the RustyFiles community.</strong>
@@ -8,8 +6,15 @@
 </div>
 
 <p align="center">
-  <img src="docs/preview.png" alt="RustyVolumeMeter dark and light LiquidGlass preview" width="680" />
+  <img src="docs/preview.png" alt="RustyVolumeMeter dark and light LiquidGlass preview" width="520" />
 </p>
+
+## App Icons
+
+| Volume OSD &amp; Tray | Companion Settings App |
+| :---: | :---: |
+| <img src="assets/volumemeter.png" width="84" alt="RustyVolumeMeter Icon" /> | <img src="assets/settings.png" width="84" alt="RustyVolumeMeter Settings Icon" /> |
+| `RustyVolumeMeter` | `RustyVolumeMeterSettings` |
 
 ---
 
