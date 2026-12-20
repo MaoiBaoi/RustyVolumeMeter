@@ -15,7 +15,7 @@ use rustyvolumemeter_core::core::{
 const W: i32 = 520;
 const H: i32 = 340;
 const FPS: usize = 25;
-const TOTAL_FRAMES: usize = 200; // 8.0 s seamless loop
+const TOTAL_FRAMES: usize = 216; // 8.64 s seamless loop
 const CORNER_R: f32 = 22.0;
 
 // Pill/mixer window placement inside 520x340 canvas (centered horizontally, room to expand down)
@@ -513,6 +513,9 @@ fn main() -> std::io::Result<()> {
     let (row1_end_x, _) = app_knob_pos(1, 0.68);
     let (sb_x, sb_top_y) = scrollbar_thumb_pos(0, apps.len());
     let (_, sb_bot_y) = scrollbar_thumb_pos(1, apps.len());
+    // Outside-click dismiss spot ~64 px (1-2 cm) to the right of the expanded mixer box
+    let click_out_x = PILL_LEFT + PILL_W as f32 + 64.0;
+    let click_out_y = PILL_TOP + MIXER_PILL_H_EXPANDED as f32 * 0.5;
 
     let dt = 1.0f32 / FPS as f32;
 
@@ -636,17 +639,26 @@ fn main() -> std::io::Result<()> {
                 cur_y = sb_bot_y + (sb_top_y - sb_bot_y) * t;
                 scroll_offset = if t < 0.55 { 1 } else { 0 };
             }
-        } else if f < 190 {
-            // Drift slightly off & fade out entire card cleanly
+        } else if f < 188 {
+            // Release scrollbar and glide to empty space ~1-2 cm right of the mixer card
             show_mixer = true;
             mixer_expand_t = 1.0;
-            let t = (f - 174) as f32 / 15.0;
-            cur_x = sb_x + 36.0 * ease_in_out_cubic(t);
-            cur_y = sb_top_y - 14.0 * ease_in_out_cubic(t);
-            mixer_fade = (1.0 - smoothstep((f - 178) as f32 / 10.0)).max(0.0);
-            cursor_op = (1.0 - smoothstep((f - 180) as f32 / 9.0)).max(0.0);
+            mixer_fade = 1.0;
+            let t = ease_in_out_cubic((f as f32 - 174.0) / 13.0);
+            cur_x = sb_x + (click_out_x - sb_x) * t;
+            cur_y = sb_top_y + (click_out_y - sb_top_y) * t;
+        } else if f < 204 {
+            // Click into empty space -> immediate smooth fade-out of the entire card
+            show_mixer = true;
+            mixer_expand_t = 1.0;
+            cur_x = click_out_x;
+            cur_y = click_out_y;
+            cursor_scale = if (188..193).contains(&f) { 0.86 } else { 1.0 };
+            mixer_fade = (1.0 - smoothstep((f as f32 - 190.0) / 11.0)).max(0.0);
+            cursor_op = (1.0 - smoothstep((f as f32 - 196.0) / 7.0)).max(0.0);
         } else {
             // Clean backdrop pause for seamless loop
+            mixer_fade = 0.0;
             cursor_op = 0.0;
         }
 
@@ -796,7 +808,7 @@ fn main() -> std::io::Result<()> {
 
         // Subtle left-click pulse when grabbing App Row 2 fader
         if (114..122).contains(&f) {
-            let rt = (f - 114) as f32 / 7.0;
+            let rt = (f as f32 - 114.0) / 7.0;
             draw_ring(
                 &mut scene,
                 row1_start_x,
@@ -807,6 +819,22 @@ fn main() -> std::io::Result<()> {
                 110.0,
                 92.0,
                 (1.0 - rt) * 0.72,
+            );
+        }
+
+        // Crisp left-click ripple in empty space right of the box -> triggers dismiss fade-out
+        if (188..199).contains(&f) {
+            let rt = (f as f32 - 188.0) / 10.0;
+            draw_ring(
+                &mut scene,
+                click_out_x,
+                click_out_y,
+                4.0 + 18.0 * smoothstep(rt),
+                1.7,
+                180.0,
+                224.0,
+                255.0,
+                (1.0 - rt) * 0.90,
             );
         }
 
