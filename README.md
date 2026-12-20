@@ -5,10 +5,37 @@
   </p>
 </div>
 
-<p align="center">
-  <img src="docs/preview_hq.webp" alt="RustyVolumeMeter LiquidGlass Mode vs. Ultra Lightweight Gaming Mode synchronized preview" width="520" /><br />
-  <sub>Synchronized side-by-side comparison: <b>LiquidGlass Mode</b> (live backdrop blur, chromatic edge refraction &amp; 3D micro-tilt) vs. <b>Ultra Lightweight / Gaming Mode</b> (<code>0.27 ms</code> render time, <code>~0.00%</code> CPU).</sub>
-</p>
+<table align="center">
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/preview_hq.webp" alt="RustyVolumeMeter LiquidGlass Mode vs. Ultra Lightweight Gaming Mode synchronized preview" width="420" /><br />
+      <sub><b>LiquidGlass vs. Gaming Mode</b><br />Live backdrop blur, chromatic refraction &amp; 3D micro-tilt vs. <code>0.27 ms</code> render time / <code>~0.00%</code> CPU.</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/preview_gesture.webp" alt="RustyVolumeMeter circle gesture spawning LiquidGlass pill and expanding into the per-app mixer" width="420" /><br />
+      <sub><b>Circle Gesture &amp; Per-App Mixer (v1.1.0)</b><br />Draw 2 to 3 circles to summon, right-click to expand, drag faders or scrollbar, click outside to dismiss.</sub>
+    </td>
+  </tr>
+</table>
+
+### Quick Start
+
+1. **Summon at your cursor:** Draw 2 to 3 quick circles with your mouse and pause briefly. The volume pill appears with the slider knob right under your cursor.
+2. **Adjust master volume:** Drag the knob or scroll to change volume, or click the speaker icon to mute.
+3. **Open the per-app mixer:** Right-click the pill to expand individual app sliders (click an app icon to mute, drag or scroll the bar to adjust volume). Height adapts automatically to 1 to 4 active apps; with 5+ apps, use the mouse wheel or drag the hover-expanding right-side scrollbar. Wallpaper Engine is pinned to the bottom row.
+4. **Dismiss:** Click anywhere outside the pill or mixer to fade it out immediately. Without clicking, it auto-hides after `1.5 s` idle (`2.0 s` after moving the mouse inside the mixer).
+
+### Gesture Settings (`RustyVolumeMeterSettings`)
+
+All changes apply live without restarting:
+- **Enable circle mouse gesture** (default: on)
+- **Active while gaming (fullscreen)** (default: off)
+- **Direction:** Left / Right (default), Only Left, or Only Right
+- **Turns (1 to 10):** Min / Max range (default: 2 to 3), plus **Strict (min only)** to reject extra circles
+- **Min / Max circle size (px):** Ignore circles that are too small or too large (default: 42 to 520 px)
+- **Min speed (px/s):** Prevent slow accidental loops from triggering (default: 220 px/s)
+
+---
 
 ## App Icons
 
@@ -33,32 +60,6 @@
   - **Remove Edge Refraction Effect** (cleaner minimal frost while keeping slider button color)
   - **Ultra Lightweight / Gaming Mode** (disables blur, screen capture, caustics & 3D tilt for minimum frame overhead)
 - **Clean Cross-Platform Split**: Pure-Rust `core` engine decoupled from OS audio & overlay backends (`Windows`, `macOS`, `Linux`).
-
----
-
-## Circle Gesture &amp; Per-App Mixer (v1.1.0)
-
-<p align="center">
-  <img src="docs/preview_gesture.webp" alt="RustyVolumeMeter circle gesture spawning LiquidGlass pill and expanding into the per-app mixer" width="520" /><br />
-  <sub>Draw 2 to 3 circles to summon the pill under your cursor, right-click to expand the per-app mixer, drag faders or the scrollbar, and click anywhere outside to dismiss.</sub>
-</p>
-
-### Quick Start
-
-1. **Summon at your cursor:** Draw 2 to 3 quick circles with your mouse and pause briefly. The volume pill appears with the slider knob right under your cursor.
-2. **Adjust master volume:** Drag the knob or scroll to change volume, or click the speaker icon to mute.
-3. **Open the per-app mixer:** Right-click the pill to expand individual app sliders (click an app icon to mute, drag or scroll the bar to adjust volume). Height adapts automatically to 1 to 4 active apps; with 5+ apps, use the mouse wheel or drag the hover-expanding right-side scrollbar. Wallpaper Engine is pinned to the bottom row.
-4. **Dismiss:** Click anywhere outside the pill or mixer to fade it out immediately. Without clicking, it auto-hides after `1.5 s` idle (`2.0 s` after moving the mouse inside the mixer).
-
-### Gesture Settings (`RustyVolumeMeterSettings`)
-
-All changes apply live without restarting:
-- **Enable circle mouse gesture** (default: on)
-- **Active while gaming (fullscreen)** (default: off)
-- **Direction:** Left / Right (default), Only Left, or Only Right
-- **Turns (1 to 10):** Min / Max range (default: 2 to 3), plus **Strict (min only)** to reject extra circles
-- **Min / Max circle size (px):** Ignore circles that are too small or too large (default: 42 to 520 px)
-- **Min speed (px/s):** Prevent slow accidental loops from triggering (default: 220 px/s)
 
 ---
 
