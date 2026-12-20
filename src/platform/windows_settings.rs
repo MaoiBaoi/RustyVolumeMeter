@@ -9,21 +9,21 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
-    HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_SHOW,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WM_SETICON, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowTextW, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+    BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CS_HREDRAW,
+    CS_VREDRAW, ES_NUMBER, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON,
+    SM_CYSCREEN, SM_CYSMICON, SW_SHOW, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
+    WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::config::{load_settings, save_settings, AppSettings};
 use super::{notify_osd_settings_changed, trigger_osd_test};
 
 const WIN_W: i32 = 456;
-const WIN_H: i32 = 382;
+const WIN_H: i32 = 508;
 
 const ID_CHK_CPU: usize = 101;
 const ID_CHK_GPU: usize = 102;
@@ -33,12 +33,19 @@ const ID_BTN_TEST: usize = 105;
 const ID_BTN_RESET: usize = 106;
 const ID_BTN_CLOSE: usize = 107;
 const ID_LBL_STATUS: usize = 108;
+const ID_EDT_GESTURE_MIN: usize = 109;
+const ID_EDT_GESTURE_MAX: usize = 110;
+const ID_EDT_GESTURE_SPEED: usize = 111;
+const ID_BTN_APPLY_GESTURE: usize = 112;
 
 struct SettingsUi {
     chk_cpu: HWND,
     chk_gpu: HWND,
     chk_no_refract: HWND,
     chk_gaming: HWND,
+    edt_gesture_min: HWND,
+    edt_gesture_max: HWND,
+    edt_gesture_speed: HWND,
     lbl_status: HWND,
     font_title: HFONT,
     font_bold: HFONT,
@@ -58,6 +65,24 @@ unsafe fn set_check(hwnd: HWND, checked: bool) {
 
 unsafe fn is_checked(hwnd: HWND) -> bool {
     SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
+}
+
+unsafe fn set_u32_text(hwnd: HWND, val: u32) {
+    let s = windows::core::HSTRING::from(val.to_string());
+    let _ = SetWindowTextW(hwnd, &s);
+}
+
+unsafe fn read_u32_text(hwnd: HWND, fallback: u32, min: u32, max: u32) -> u32 {
+    let mut buf = [0u16; 32];
+    let len = GetWindowTextW(hwnd, &mut buf) as usize;
+    if len == 0 {
+        return fallback;
+    }
+    let s = String::from_utf16_lossy(&buf[..len]);
+    s.trim()
+        .parse::<u32>()
+        .map(|n| n.clamp(min, max))
+        .unwrap_or(fallback)
 }
 
 unsafe fn make_font(pt_height: i32, weight: i32) -> HFONT {
@@ -99,6 +124,9 @@ unsafe fn sync_controls_and_apply(ui: &mut SettingsUi, message_prefix: &str) {
     set_check(ui.chk_gpu, ui.settings.use_gpu);
     set_check(ui.chk_no_refract, ui.settings.disable_refraction);
     set_check(ui.chk_gaming, ui.settings.gaming_mode);
+    set_u32_text(ui.edt_gesture_min, ui.settings.gesture_min_size_px);
+    set_u32_text(ui.edt_gesture_max, ui.settings.gesture_max_size_px);
+    set_u32_text(ui.edt_gesture_speed, ui.settings.gesture_min_speed_px_s);
 
     save_settings(&ui.settings);
     let running = notify_osd_settings_changed();
@@ -139,15 +167,29 @@ unsafe extern "system" fn settings_wnd_proc(
             let chk_gaming = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Ultra Lightweight / Gaming Mode"), BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, 32, 232, 376, 22, ID_CHK_GAMING, font_body);
             create_ctrl(hwnd, hinst, w!("STATIC"), w!("Disables blur, capture, caustics & 3D tilt for lowest overhead."), 0x0080, 50, 254, 366, 18, 0, font_muted);
 
-            let lbl_status = create_ctrl(hwnd, hinst, w!("STATIC"), w!("Ready."), 0, 20, 292, 402, 18, ID_LBL_STATUS, font_muted);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Test OSD"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 18, 316, 100, 28, ID_BTN_TEST, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Reset Defaults"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 126, 316, 114, 28, ID_BTN_RESET, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Close"), BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, 326, 316, 96, 28, ID_BTN_CLOSE, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Circle Gesture Deadzone && Speed (Beta)"), BS_GROUPBOX as u32, 18, 292, 404, 118, 0, font_bold);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min circle size (px):"), 0, 32, 319, 150, 20, 0, font_body);
+            let edt_gesture_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("42"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 317, 68, 22, ID_EDT_GESTURE_MIN, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("(20-300, smaller ignored)"), 0, 266, 320, 148, 18, 0, font_muted);
+
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Max circle size (px):"), 0, 32, 347, 150, 20, 0, font_body);
+            let edt_gesture_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("520"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 345, 68, 22, ID_EDT_GESTURE_MAX, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("(80-1200, larger ignored)"), 0, 266, 348, 148, 18, 0, font_muted);
+
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min speed (px/s):"), 0, 32, 375, 150, 20, 0, font_body);
+            let edt_gesture_speed = create_ctrl(hwnd, hinst, w!("EDIT"), w!("220"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 373, 68, 22, ID_EDT_GESTURE_SPEED, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Apply"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 268, 372, 74, 24, ID_BTN_APPLY_GESTURE, font_body);
+
+            let lbl_status = create_ctrl(hwnd, hinst, w!("STATIC"), w!("Ready."), 0, 20, 418, 402, 18, ID_LBL_STATUS, font_muted);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Test OSD"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 18, 442, 100, 28, ID_BTN_TEST, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Reset Defaults"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 126, 442, 114, 28, ID_BTN_RESET, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Close"), BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, 326, 442, 96, 28, ID_BTN_CLOSE, font_body);
 
             let settings = load_settings();
             let mut ui = SettingsUi {
-                chk_cpu, chk_gpu, chk_no_refract, chk_gaming, lbl_status,
-                font_title, font_bold, font_body, font_muted, bg_brush, settings,
+                chk_cpu, chk_gpu, chk_no_refract, chk_gaming,
+                edt_gesture_min, edt_gesture_max, edt_gesture_speed,
+                lbl_status, font_title, font_bold, font_body, font_muted, bg_brush, settings,
             };
             sync_controls_and_apply(&mut ui, "Loaded settings");
             UI.with(|cell| { *cell.borrow_mut() = Some(ui); });
@@ -183,6 +225,18 @@ unsafe extern "system" fn settings_wnd_proc(
                                 ID_CHK_GPU => { ui.settings.use_gpu = true; sync_controls_and_apply(ui, "Saved: GPU backend"); }
                                 ID_CHK_NO_REFRACT => { ui.settings.disable_refraction = is_checked(ui.chk_no_refract); sync_controls_and_apply(ui, "Saved"); }
                                 ID_CHK_GAMING => { ui.settings.gaming_mode = is_checked(ui.chk_gaming); sync_controls_and_apply(ui, "Saved"); }
+                                ID_BTN_APPLY_GESTURE => {
+                                    let min_sz = read_u32_text(ui.edt_gesture_min, ui.settings.gesture_min_size_px, 20, 300);
+                                    let mut max_sz = read_u32_text(ui.edt_gesture_max, ui.settings.gesture_max_size_px, 80, 1200);
+                                    if max_sz < min_sz + 20 {
+                                        max_sz = (min_sz + 20).min(1200);
+                                    }
+                                    let speed = read_u32_text(ui.edt_gesture_speed, ui.settings.gesture_min_speed_px_s, 50, 2000);
+                                    ui.settings.gesture_min_size_px = min_sz;
+                                    ui.settings.gesture_max_size_px = max_sz;
+                                    ui.settings.gesture_min_speed_px_s = speed;
+                                    sync_controls_and_apply(ui, "Saved gesture thresholds");
+                                }
                                 ID_BTN_TEST => {
                                     let msg_w = if trigger_osd_test() {
                                         w!("Triggered live RustyVolumeMeter preview.")

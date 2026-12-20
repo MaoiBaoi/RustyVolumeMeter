@@ -8,6 +8,9 @@ pub struct AppSettings {
     pub disable_refraction: bool,
     pub gaming_mode: bool,
     pub live_blur_mode: bool,
+    pub gesture_min_size_px: u32,
+    pub gesture_max_size_px: u32,
+    pub gesture_min_speed_px_s: u32,
 }
 
 impl Default for AppSettings {
@@ -17,6 +20,9 @@ impl Default for AppSettings {
             disable_refraction: false,
             gaming_mode: false,
             live_blur_mode: true,
+            gesture_min_size_px: 42,
+            gesture_max_size_px: 520,
+            gesture_min_speed_px_s: 220,
         }
     }
 }
@@ -79,6 +85,13 @@ fn parse_bool(val: &str, default: bool) -> bool {
     }
 }
 
+fn parse_u32(val: &str, default: u32, min: u32, max: u32) -> u32 {
+    val.trim()
+        .parse::<u32>()
+        .map(|n| n.clamp(min, max))
+        .unwrap_or(default)
+}
+
 pub fn load_settings() -> AppSettings {
     let mut settings = AppSettings::default();
     let path = config_file_path();
@@ -99,9 +112,24 @@ pub fn load_settings() -> AppSettings {
                 }
                 "gaming_mode" => settings.gaming_mode = parse_bool(v, settings.gaming_mode),
                 "live_blur_mode" => settings.live_blur_mode = parse_bool(v, settings.live_blur_mode),
+                "gesture_min_size_px" => {
+                    settings.gesture_min_size_px =
+                        parse_u32(v, settings.gesture_min_size_px, 20, 300)
+                }
+                "gesture_max_size_px" => {
+                    settings.gesture_max_size_px =
+                        parse_u32(v, settings.gesture_max_size_px, 80, 1200)
+                }
+                "gesture_min_speed_px_s" => {
+                    settings.gesture_min_speed_px_s =
+                        parse_u32(v, settings.gesture_min_speed_px_s, 50, 2000)
+                }
                 _ => {}
             }
         }
+    }
+    if settings.gesture_max_size_px < settings.gesture_min_size_px + 20 {
+        settings.gesture_max_size_px = (settings.gesture_min_size_px + 20).min(1200);
     }
     settings
 }
@@ -114,8 +142,17 @@ pub fn save_settings(s: &AppSettings) {
          use_gpu = {}\n\
          disable_refraction = {}\n\
          gaming_mode = {}\n\
-         live_blur_mode = {}\n",
-        s.use_gpu, s.disable_refraction, s.gaming_mode, s.live_blur_mode
+         live_blur_mode = {}\n\
+         gesture_min_size_px = {}\n\
+         gesture_max_size_px = {}\n\
+         gesture_min_speed_px_s = {}\n",
+        s.use_gpu,
+        s.disable_refraction,
+        s.gaming_mode,
+        s.live_blur_mode,
+        s.gesture_min_size_px,
+        s.gesture_max_size_px,
+        s.gesture_min_speed_px_s
     );
     let _ = fs::write(config_file_path(), toml);
 }

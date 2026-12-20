@@ -355,10 +355,18 @@ struct Win32Host {
     gesture: CircleGestureDetector,
     pending_spawn: bool,
     pending_since_ms: u64,
+    pending_dir: f32,
+    pending_extra_rad: f32,
+    pending_prev_x: f32,
+    pending_prev_y: f32,
+    pending_prev_vx: f32,
+    pending_prev_vy: f32,
+    pending_has_vec: bool,
     settle_prev_tick_ms: u64,
     settle_still_ms: u64,
     settle_last_x: i32,
     settle_last_y: i32,
+    spawned_by_gesture: bool,
     audio: Option<AudioController>,
     dib_dc: HDC,
     dib_bmp: HBITMAP,
@@ -372,18 +380,33 @@ struct Win32Host {
 
 impl Win32Host {
     fn new() -> Self {
+        let settings = load_settings();
+        let mut gesture = CircleGestureDetector::new();
+        gesture.apply_config(
+            settings.gesture_min_size_px,
+            settings.gesture_max_size_px,
+            settings.gesture_min_speed_px_s,
+        );
         Self {
             hwnd: HWND::default(),
             win_left: 0,
             win_top: 0,
-            engine: OsdEngine::new(load_settings()),
-            gesture: CircleGestureDetector::new(),
+            engine: OsdEngine::new(settings),
+            gesture,
             pending_spawn: false,
             pending_since_ms: 0,
+            pending_dir: 1.0,
+            pending_extra_rad: 0.0,
+            pending_prev_x: 0.0,
+            pending_prev_y: 0.0,
+            pending_prev_vx: 0.0,
+            pending_prev_vy: 0.0,
+            pending_has_vec: false,
             settle_prev_tick_ms: 0,
             settle_still_ms: 0,
             settle_last_x: 0,
             settle_last_y: 0,
+            spawned_by_gesture: false,
             audio: None,
             dib_dc: HDC::default(),
             dib_bmp: HBITMAP::default(),
@@ -600,6 +623,7 @@ impl Win32Host {
         let was_visible = self.engine.visible;
         let (need_show, need_timer) = self.engine.show_volume(vol, muted, dir);
         if need_show && !was_visible {
+            self.spawned_by_gesture = false;
             self.position_window();
             if !self.engine.settings.gaming_mode {
                 self.capture_background(true);
@@ -625,6 +649,7 @@ impl Win32Host {
         let (need_show, need_timer) = self.engine.show_volume(vol, muted, 0);
         // Keep the OSD around slightly longer after a gesture spawn so it's easy to grab & drag.
         self.engine.hold_remaining_ms = 2400.0;
+        self.spawned_by_gesture = true;
         self.engine.frame_dirty = true;
         if !self.engine.settings.gaming_mode {
             self.capture_background(true);
@@ -785,6 +810,7 @@ unsafe extern "system" fn wnd_proc(
                         let was_visible = host.engine.visible;
                         let (s, t) = host.engine.on_external_volume(vol, muted);
                         if s && !was_visible {
+                            host.spawned_by_gesture = false;
                             host.position_window();
                             if !host.engine.settings.gaming_mode {
                                 host.capture_background(true);
@@ -813,6 +839,11 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
                         host.engine.apply_settings(new_settings);
+                        host.gesture.apply_config(
+                            new_settings.gesture_min_size_px,
+                            new_settings.gesture_max_size_px,
+                            new_settings.gesture_min_speed_px_s,
+                        );
                         host.apply_display_affinity();
                         if host.engine.visible {
                             if !host.engine.settings.gaming_mode {
@@ -927,6 +958,36 @@ unsafe extern "system" fn wnd_proc(
                                     host.settle_prev_tick_ms = now_ms;
                                     let dx = (pt.x - host.settle_last_x) as f32;
                                     let dy = (pt.y - host.settle_last_y) as f32;
+
+                                    // Track extra rotation while waiting to settle: if user keeps
+                                    // spinning into a 3rd circle (~>= 0.65 extra turn), cancel!
+                                    let vx = pt.x as f32 - host.pending_prev_x;
+                                    let vy = pt.y as f32 - host.pending_prev_y;
+                                    if vx.hypot(vy) >= 7.0 {
+                                        if host.pending_has_vec {
+                                            let cross =
+                                                host.pending_prev_vx * vy - host.pending_prev_vy * vx;
+                                            let dot =
+                                                host.pending_prev_vx * vx + host.pending_prev_vy * vy;
+                                            let dtheta = cross.atan2(dot);
+                                            if dtheta.abs() < 2.8
+                                                && dtheta * host.pending_dir > 0.0
+                                            {
+                                                host.pending_extra_rad += dtheta.abs();
+                                            }
+                                        }
+                                        host.pending_prev_vx = vx;
+                                        host.pending_prev_vy = vy;
+                                        host.pending_has_vec = true;
+                                        host.pending_prev_x = pt.x as f32;
+                                        host.pending_prev_y = pt.y as f32;
+                                    }
+                                    if host.pending_extra_rad >= std::f32::consts::TAU * 0.65 {
+                                        host.pending_spawn = false;
+                                        host.gesture.cancel_with_cooldown(now_ms);
+                                        return;
+                                    }
+
                                     if dx.hypot(dy) <= 6.0 {
                                         host.settle_still_ms += dt_ms;
                                     } else {
@@ -952,11 +1013,18 @@ unsafe extern "system" fn wnd_proc(
                                             timer_ms = 33;
                                         }
                                     }
-                                } else if host.gesture.push(pt.x as f32, pt.y as f32, now_ms) {
+                                } else if let Some(dir) =
+                                    host.gesture.push(pt.x as f32, pt.y as f32, now_ms)
+                                {
                                     // Gesture detected: wait until the user stops wobbling/moving
                                     // before popping the OSD directly under the resting cursor.
                                     host.pending_spawn = true;
                                     host.pending_since_ms = now_ms;
+                                    host.pending_dir = dir;
+                                    host.pending_extra_rad = 0.0;
+                                    host.pending_prev_x = pt.x as f32;
+                                    host.pending_prev_y = pt.y as f32;
+                                    host.pending_has_vec = false;
                                     host.settle_prev_tick_ms = now_ms;
                                     host.settle_still_ms = 0;
                                     host.settle_last_x = pt.x;
@@ -1059,7 +1127,13 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(ref mut host) = *guard {
                         if host.engine.is_dragging {
                             host.engine.is_dragging = false;
-                            host.engine.hold_remaining_ms = 1250.0;
+                            if host.spawned_by_gesture {
+                                // Fast fade-out right after releasing a gesture-spawned drag.
+                                host.engine.hold_remaining_ms = 220.0;
+                                host.spawned_by_gesture = false;
+                            } else {
+                                host.engine.hold_remaining_ms = 1250.0;
+                            }
                             stop_capture = true;
                         }
                     }
