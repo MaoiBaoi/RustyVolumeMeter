@@ -5,18 +5,15 @@
   </p>
 </div>
 
-<table align="center">
-  <tr>
-    <td align="center" valign="top">
-      <img src="docs/preview_hq.webp" alt="RustyVolumeMeter LiquidGlass Mode vs. Ultra Lightweight Gaming Mode synchronized preview" width="420" /><br />
-      <sub><b>LiquidGlass vs. Gaming Mode</b><br />Live backdrop blur, chromatic refraction &amp; 3D micro-tilt vs. <code>0.27 ms</code> render time / <code>~0.00%</code> CPU.</sub>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/preview_gesture.webp" alt="RustyVolumeMeter circle gesture spawning LiquidGlass pill and expanding into the per-app mixer" width="420" /><br />
-      <sub><b>Circle Gesture &amp; Per-App Mixer (v1.1.0)</b><br />Draw 2 to 3 circles to summon, right-click to expand, drag faders or scrollbar, click outside to dismiss.</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/preview_hq.webp" alt="RustyVolumeMeter LiquidGlass Mode vs. Ultra Lightweight Gaming Mode synchronized preview" width="520" /><br />
+  <sub><b>LiquidGlass vs. Gaming Mode</b>: Live backdrop blur, chromatic refraction &amp; 3D micro-tilt vs. <code>0.27 ms</code> render time / <code>~0.00%</code> CPU.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/preview_gesture.webp" alt="RustyVolumeMeter circle gesture spawning LiquidGlass pill and expanding into the per-app mixer" width="520" /><br />
+  <sub><b>Circle Gesture &amp; Per-App Mixer (v1.1.0)</b>: Draw 2 to 3 circles to summon, right-click to expand, drag faders or scrollbar, click outside to dismiss.</sub>
+</p>
 
 ### Quick Start
 
