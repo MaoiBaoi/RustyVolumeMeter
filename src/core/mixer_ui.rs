@@ -119,6 +119,16 @@ pub fn scroll_index_for_mixer_y(client_y: i32, total_apps: usize) -> usize {
     (frac * max_scroll as f32).round() as usize
 }
 
+/// Target expanded mixer height tailored to the actual number of app rows (capped at 4 visible).
+pub fn mixer_expanded_height_for_apps(app_count: usize) -> i32 {
+    let shown = app_count.min(MAX_VISIBLE_APPS) as i32;
+    if shown == 0 {
+        PILL_H
+    } else {
+        MIXER_APPS_TOP + shown * MIXER_ROW_H + 10
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_mixer_frame(
     out_pixels: &mut [u32],
@@ -142,9 +152,10 @@ pub fn render_mixer_frame(
 ) -> i32 {
     let t = expand_t.clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t).powi(3);
-    let pill_h = (PILL_H as f32 + (MIXER_PILL_H_EXPANDED - PILL_H) as f32 * ease)
+    let target_h = mixer_expanded_height_for_apps(apps.len());
+    let pill_h = (PILL_H as f32 + (target_h - PILL_H) as f32 * ease)
         .round()
-        .clamp(PILL_H as f32, MIXER_PILL_H_EXPANDED as f32) as i32;
+        .clamp(PILL_H as f32, target_h as f32) as i32;
 
     out_pixels.fill(0);
 
@@ -479,7 +490,7 @@ pub fn render_mixer_frame(
     );
 
     // 3. Subtle divider + up to 4 visible app rows (clipped by pill_h during expand animation)
-    if pill_h > MIXER_DIVIDER_Y + 4 {
+    if !apps.is_empty() && pill_h > MIXER_DIVIDER_Y + 4 {
         draw_rounded_rect_solid(
             &mut pill,
             pw,
@@ -745,5 +756,15 @@ mod tests {
     fn volume_mapping_clamps_cleanly() {
         assert!((volume_for_mixer_x(MIXER_OX, false) - 0.0).abs() < 1e-4);
         assert!((volume_for_mixer_x(MIXER_OX + PILL_W, false) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn expanded_height_shrinks_for_fewer_than_four_apps() {
+        assert_eq!(mixer_expanded_height_for_apps(0), PILL_H);
+        assert_eq!(mixer_expanded_height_for_apps(1), MIXER_APPS_TOP + MIXER_ROW_H + 10);
+        assert_eq!(mixer_expanded_height_for_apps(2), MIXER_APPS_TOP + MIXER_ROW_H * 2 + 10);
+        assert_eq!(mixer_expanded_height_for_apps(3), MIXER_APPS_TOP + MIXER_ROW_H * 3 + 10);
+        assert_eq!(mixer_expanded_height_for_apps(4), MIXER_PILL_H_EXPANDED);
+        assert_eq!(mixer_expanded_height_for_apps(7), MIXER_PILL_H_EXPANDED);
     }
 }
