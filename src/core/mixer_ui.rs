@@ -2,7 +2,10 @@ use crate::core::overlay_ui::{
     blend_pixel_over, draw_rounded_rect_solid, draw_speaker_icon, draw_spectrum_bar,
     draw_vector_text_right, spectrum_gradient_color,
 };
-use crate::core::{box_blur_h, box_blur_v, liquid_caustic_spectrum, sd_rounded_box, BAR_H, BAR_X, BAR_Y, BG_PAD, PILL_H, PILL_W, SS};
+use crate::core::{
+    box_blur_h, box_blur_v, liquid_caustic_spectrum, rounded_box_gradient, sd_rounded_box, BAR_H,
+    BAR_X, BAR_Y, BG_PAD, PILL_H, PILL_W, SS,
+};
 
 pub const MAX_VISIBLE_APPS: usize = 4;
 pub const MIXER_W: i32 = crate::core::CANVAS_W; // 296
@@ -182,7 +185,8 @@ pub fn render_mixer_frame(
     };
     let rim_scale = if light_bg { 125.0 } else { 148.0 };
 
-    // 1. Glass surface (matches core/mod.rs LiquidGlass pill optics)
+    // 1. Glass surface (1:1 match to core/mod.rs init_pill_geometry & build_pill_base_cache)
+    const BEZEL_WIDTH: f32 = 10.5;
     for y in 0..ph {
         let py = y as f32 * inv_ss;
         let row = (y * pw) as usize;
@@ -190,36 +194,38 @@ pub fn render_mixer_frame(
             let px = x as f32 * inv_ss;
             let lx = px - half_w;
             let ly = py - half_h;
-            let sd = sd_rounded_box(lx, ly, half_w - 0.5, half_h - 0.5, rad);
-            if sd >= 0.75 {
+            let sd = sd_rounded_box(lx, ly, half_w - 1.5, half_h - 1.5, rad - 1.5);
+            if sd > 0.8 {
                 continue;
             }
-            let cov = (0.75 - sd).clamp(0.0, 1.0);
-            let inside = (-sd).max(0.0);
-
-            let lens_curve = (1.0 - (inside / 16.0).clamp(0.0, 1.0)).powf(2.1);
+            let cov = (0.8 - sd).clamp(0.0, 1.0);
+            let depth = (-sd).max(0.0);
+            let t_bez = (1.0 - depth / BEZEL_WIDTH).max(0.0);
+            let lens_curve = t_bez * t_bez * (3.0 - 2.0 * t_bez);
 
             let (mut r, mut g, mut b, alpha) = if gaming_mode {
-                (22.0f32, 26.0f32, 34.0f32, 234.0f32)
-            } else {
-                // Exact material match to core/mod.rs build_pill_base_cache()
-                let eff_clarity = if live_blur_mode {
-                    0.34 + lens_curve * 0.48
-                } else {
-                    0.06 + lens_curve * 0.56
-                };
-                let edge_bend = if !disable_refraction && inside < 14.0 {
-                    let f = 1.0 - inside / 14.0;
-                    f * f * 8.0
+                let rim_line = if depth < 1.35 {
+                    (-((depth - 0.45) / 0.45).powi(2)).exp() * 46.0
                 } else {
                     0.0
                 };
-                let dist_len = lx.hypot(ly).max(1.0);
-                let nx = lx / dist_len;
-                let ny = ly / dist_len;
-                let sx = (px + nx * edge_bend) + BG_PAD as f32;
-                let sy = (py + ny * edge_bend) + BG_PAD as f32;
-                let disp = if disable_refraction { 0.0 } else { lens_curve * 2.2 };
+                (
+                    16.0 + rim_line,
+                    19.0 + rim_line,
+                    27.0 + rim_line * 1.05,
+                    168.0 + rim_line * 0.8,
+                )
+            } else {
+                let (nx, ny) = rounded_box_gradient(lx, ly, half_w - 1.5, half_h - 1.5, rad - 1.5);
+                let bend = if disable_refraction { 0.0 } else { lens_curve * 10.2 };
+                let disp = if disable_refraction { 0.0 } else { lens_curve * 1.65 };
+                let eff_clarity = if live_blur_mode {
+                    if disable_refraction { 0.14 } else { 0.22 + lens_curve * 0.74 }
+                } else {
+                    0.06 + lens_curve * 0.56
+                };
+                let sx = (px - nx * bend) + BG_PAD as f32;
+                let sy = (py - ny * bend) + BG_PAD as f32;
                 let sample = |buf: &[u32], fx: f32, fy: f32| -> (f32, f32, f32) {
                     let ix = (fx.round() as i32).clamp(0, bg_w - 1);
                     let iy = (fy.round() as i32).clamp(0, bg_h - 1);
@@ -252,13 +258,11 @@ pub fn render_mixer_frame(
                     )
                 };
 
-                // Exact 1.15x saturation boost
                 let lum = 0.299 * tr + 0.587 * tg + 0.114 * tb;
                 tr = lum + (tr - lum) * 1.15;
                 tg = lum + (tg - lum) * 1.15;
                 tb = lum + (tb - lum) * 1.15;
 
-                // Exact frost tint & alpha (183/255) from build_pill_base_cache()
                 if light_bg {
                     let frost = 0.060 * (1.0 - lens_curve * 0.55);
                     tr = tr * (1.0 - frost) + 255.0 * frost;
@@ -274,24 +278,21 @@ pub fn render_mixer_frame(
             };
 
             if !gaming_mode {
-                let theta = (ly * 0.90).atan2(lx * 0.55);
+                let theta = ly.atan2(lx * 0.20);
                 let (sin_t, cos_t) = theta.sin_cos();
                 let (sin_2t, cos_2t) = (2.0 * theta).sin_cos();
-                let (sin_w1, cos_w1) = (theta * 2.0 + 0.55).sin_cos();
-                let (sin_w2, cos_w2) = (theta * 3.0 - 0.85).sin_cos();
+                let (sin_w1, cos_w1) = (2.0 * theta + depth * 0.24).sin_cos();
+                let (sin_w2, cos_w2) = (3.0 * theta - ly * 0.12).sin_cos();
 
-                let lens_curve = (1.0 - (inside / 16.0).clamp(0.0, 1.0)).powf(2.1);
-                let rim_base = (1.0 - (inside / 2.2).clamp(0.0, 1.0)).powf(1.35);
+                // Exact razor-thin Gaussian rim from core/mod.rs init_pill_geometry()
+                let rim_base = if depth < 3.2 {
+                    let d_rim = (depth - 0.55) / 0.65;
+                    (-(d_rim * d_rim)).exp()
+                } else {
+                    0.0
+                };
+                let base_diag = (0.5 + 0.5 * (2.0 * (theta - 0.65)).cos()).powf(2.2);
 
-                // Parallax-shifted top studio reflection sheen
-                let sheen_y = py - (mouse_ny * 10.0);
-                let sheen = (1.0 - (sheen_y / pill_h as f32 * 4.2).max(0.0)).max(0.0)
-                    * if light_bg { 16.0 } else { 22.0 };
-                r += sheen;
-                g += sheen;
-                b += sheen * 1.08;
-
-                // Exact chromatic caustic & specular hot-ridge optics from main OSD pill
                 let cos1 = cos_t * cos_o + sin_t * sin_o;
                 let cos2 = cos_2t * cos_2o + sin_2t * sin_2o;
                 let u2 = 0.5 + 0.5 * cos2;
@@ -333,9 +334,8 @@ pub fn render_mixer_frame(
                 }
 
                 if rim_base > 0.0 {
-                    let base_diag = ((lx / half_w) * (-0.5) + (ly / half_h) * (-0.5) + 0.5).clamp(0.0, 1.0) * 0.35;
-                    let corner_energy = dual_lobe * 0.72 + primary_lobe * 0.22 + base_diag;
-                    let rim_boost = rim_base * (0.16 + corner_energy) * rim_scale;
+                    let corner_energy = dual_lobe * 0.72 + primary_lobe * 0.22 + base_diag * 0.24;
+                    let rim_boost = rim_base * (0.18 + corner_energy) * rim_scale;
                     if disable_refraction {
                         r += rim_boost * 0.95;
                         g += rim_boost * 0.97;
@@ -346,11 +346,6 @@ pub fn render_mixer_frame(
                         b += rim_boost * (0.90 + 0.24 * cb);
                     }
                 }
-            } else if inside < 1.1 {
-                let rim = (1.0 - inside / 1.1) * 0.22;
-                r = r * (1.0 - rim) + 180.0 * rim;
-                g = g * (1.0 - rim) + 200.0 * rim;
-                b = b * (1.0 - rim) + 235.0 * rim;
             }
 
             let ia = (alpha * cov).round().clamp(0.0, 255.0) as u32;

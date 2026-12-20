@@ -791,7 +791,7 @@ impl Win32Host {
 
             self.engine.fading_out = false;
             self.engine.fade_linear = 1.0;
-            self.engine.hold_remaining_ms = 3000.0;
+            self.engine.hold_remaining_ms = 1500.0;
             self.mixer_last_tick_ms = self.engine.elapsed_ms();
             self.mixer_mouse_nx = 0.0;
             self.mixer_mouse_ny = 0.0;
@@ -1324,7 +1324,7 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
 
-                                // Auto-hide countdown: 3.0s after right-click, 1.5s after drag/scroll/click.
+                                // Auto-hide countdown: 1.5s after right-click, 0.5s after drag/scroll/click.
                                 // Fades out the ENTIRE expanded card directly without needing a 2nd right-click.
                                 if host.mixer_drag_row.is_none() {
                                     if !host.engine.fading_out {
@@ -1576,7 +1576,7 @@ unsafe extern "system" fn wnd_proc(
                                 MixerHit::RowIcon(0) => {
                                     host.engine.fading_out = false;
                                     host.engine.fade_linear = 1.0;
-                                    host.engine.hold_remaining_ms = 1500.0;
+                                    host.engine.hold_remaining_ms = 500.0;
                                     if let Some(ref audio) = host.audio {
                                         audio.request_toggle_mute();
                                     }
@@ -1586,7 +1586,7 @@ unsafe extern "system" fn wnd_proc(
                                 MixerHit::RowIcon(slot) => {
                                     host.engine.fading_out = false;
                                     host.engine.fade_linear = 1.0;
-                                    host.engine.hold_remaining_ms = 1500.0;
+                                    host.engine.hold_remaining_ms = 500.0;
                                     let idx = host.mixer_scroll + (slot - 1);
                                     if let Some(app) = host.mixer_apps.get_mut(idx) {
                                         if let Some(next_muted) = host.mixer.toggle_app_mute(app.pid) {
@@ -1599,7 +1599,7 @@ unsafe extern "system" fn wnd_proc(
                                 MixerHit::RowBar(0) => {
                                     host.engine.fading_out = false;
                                     host.engine.fade_linear = 1.0;
-                                    host.engine.hold_remaining_ms = 1500.0;
+                                    host.engine.hold_remaining_ms = 500.0;
                                     host.mixer_drag_row = Some(0);
                                     host.engine.is_dragging = true;
                                     let vol = volume_for_mixer_x(x, true);
@@ -1618,7 +1618,7 @@ unsafe extern "system" fn wnd_proc(
                                     if let Some(app) = host.mixer_apps.get_mut(idx) {
                                         host.engine.fading_out = false;
                                         host.engine.fade_linear = 1.0;
-                                        host.engine.hold_remaining_ms = 1500.0;
+                                        host.engine.hold_remaining_ms = 500.0;
                                         host.mixer_drag_row = Some(slot);
                                         host.engine.is_dragging = true;
                                         let vol = volume_for_mixer_x(x, false);
@@ -1689,7 +1689,7 @@ unsafe extern "system" fn wnd_proc(
                             if let Some(slot) = host.mixer_drag_row {
                                 host.engine.fading_out = false;
                                 host.engine.fade_linear = 1.0;
-                                host.engine.hold_remaining_ms = 1500.0;
+                                host.engine.hold_remaining_ms = 500.0;
                                 if slot == 0 {
                                     let vol = volume_for_mixer_x(x, true);
                                     host.engine.target_vol = vol;
@@ -1749,7 +1749,7 @@ unsafe extern "system" fn wnd_proc(
                             if was_mixer_drag {
                                 host.engine.fading_out = false;
                                 host.engine.fade_linear = 1.0;
-                                host.engine.hold_remaining_ms = 1500.0;
+                                host.engine.hold_remaining_ms = 500.0;
                                 host.mixer_dirty = true;
                                 host.present_mixer_frame();
                             } else if host.spawned_by_gesture {
@@ -1797,7 +1797,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                             host.engine.fading_out = false;
                             host.engine.fade_linear = 1.0;
-                            host.engine.hold_remaining_ms = 1500.0;
+                            host.engine.hold_remaining_ms = 500.0;
                             return;
                         }
 
