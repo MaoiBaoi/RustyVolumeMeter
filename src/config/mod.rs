@@ -55,7 +55,7 @@ impl Default for AppSettings {
             gaming_mode: false,
             live_blur_mode: true,
             start_with_windows: true,
-            hide_windows_osd: false,
+            hide_windows_osd: true,
             gesture_enabled: true,
             gesture_active_while_gaming: false,
             gesture_strict_turns: false,
