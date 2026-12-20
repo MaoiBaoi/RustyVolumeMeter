@@ -35,6 +35,7 @@ pub struct AppSettings {
     pub gaming_mode: bool,
     pub live_blur_mode: bool,
     pub start_with_windows: bool,
+    pub hide_windows_osd: bool,
     pub gesture_enabled: bool,
     pub gesture_active_while_gaming: bool,
     pub gesture_strict_turns: bool,
@@ -54,6 +55,7 @@ impl Default for AppSettings {
             gaming_mode: false,
             live_blur_mode: true,
             start_with_windows: true,
+            hide_windows_osd: false,
             gesture_enabled: true,
             gesture_active_while_gaming: false,
             gesture_strict_turns: false,
@@ -155,6 +157,9 @@ pub fn load_settings() -> AppSettings {
                 "start_with_windows" => {
                     settings.start_with_windows = parse_bool(v, settings.start_with_windows)
                 }
+                "hide_windows_osd" => {
+                    settings.hide_windows_osd = parse_bool(v, settings.hide_windows_osd)
+                }
                 "gesture_enabled" => {
                     settings.gesture_enabled = parse_bool(v, settings.gesture_enabled)
                 }
@@ -210,6 +215,7 @@ pub fn save_settings(s: &AppSettings) {
          gaming_mode = {}\n\
          live_blur_mode = {}\n\
          start_with_windows = {}\n\
+         hide_windows_osd = {}\n\
          gesture_enabled = {}\n\
          gesture_active_while_gaming = {}\n\
          gesture_strict_turns = {}\n\
@@ -224,6 +230,7 @@ pub fn save_settings(s: &AppSettings) {
         s.gaming_mode,
         s.live_blur_mode,
         s.start_with_windows,
+        s.hide_windows_osd,
         s.gesture_enabled,
         s.gesture_active_while_gaming,
         s.gesture_strict_turns,

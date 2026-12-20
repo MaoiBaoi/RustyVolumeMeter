@@ -41,8 +41,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, KillTimer, LoadCursorW, LoadIconW,
+    FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, LoadIconW,
     LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetCursor, SetForegroundWindow, SetProcessDPIAware, SetTimer, SetWindowDisplayAffinity,
     ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
@@ -77,7 +78,9 @@ const WM_APP_TEST_OSD: u32 = WM_APP + 11;
 
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_GESTURE_ID: usize = 2;
+const TIMER_HIDE_OSD_ID: usize = 3;
 const GESTURE_POLL_MS: u32 = 30;
+const HIDE_OSD_POLL_MS: u32 = 120;
 const CMD_EXIT: usize = 1001;
 const CMD_TOGGLE_BLUR: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
@@ -148,6 +151,110 @@ pub fn trigger_osd_test() -> bool {
 }
 
 /// Registers or removes `RustyVolumeMeter.exe` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// Version-adaptive Microsoft volume OSD hider (same Win32 window-class approach
+/// as HideVolumeOSD: Win10 `NativeHWNDHost`/`DirectUIHWND` and Win11 22H2-26H2
+/// `XamlExplorerHostIslandWindow` filtered strictly to compact flyout dimensions).
+struct WindowsOsdHider {
+    hidden_hwnds: Vec<isize>,
+}
+
+impl WindowsOsdHider {
+    const fn new() -> Self {
+        Self {
+            hidden_hwnds: Vec::new(),
+        }
+    }
+
+    unsafe fn hide_hwnd(&mut self, hwnd: HWND) {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let raw = hwnd.0 as isize;
+        if !self.hidden_hwnds.contains(&raw) {
+            self.hidden_hwnds.push(raw);
+        }
+    }
+
+    unsafe fn hide_if_found(&mut self) {
+        // 1. Windows 10 / legacy shell flyout: NativeHWNDHost -> DirectUIHWND
+        let mut prev = HWND::default();
+        while let Ok(hwnd) = FindWindowExW(HWND::default(), prev, w!("NativeHWNDHost"), None) {
+            if hwnd.0.is_null() {
+                break;
+            }
+            prev = hwnd;
+            let has_dui = FindWindowExW(hwnd, HWND::default(), w!("DirectUIHWND"), None)
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false);
+            if has_dui {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    if w > 0 && w <= 420 && h > 0 && h <= 260 {
+                        self.hide_hwnd(hwnd);
+                    }
+                }
+            }
+        }
+
+        // 2. Windows 11 (22H2-26H2) XAML island flyout: strictly capped to compact OSD size
+        let mut prev = HWND::default();
+        while let Ok(hwnd) =
+            FindWindowExW(HWND::default(), prev, w!("XamlExplorerHostIslandWindow"), None)
+        {
+            if hwnd.0.is_null() {
+                break;
+            }
+            prev = hwnd;
+            let has_bridge = FindWindowExW(
+                hwnd,
+                HWND::default(),
+                w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+                None,
+            )
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false)
+                || FindWindowExW(hwnd, HWND::default(), w!("DesktopWindowXamlSource"), None)
+                    .map(|h| !h.0.is_null())
+                    .unwrap_or(false);
+            if has_bridge {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    if w > 0 && w <= 440 && h > 0 && h <= 180 {
+                        self.hide_hwnd(hwnd);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn restore_all(&mut self) {
+        for raw in self.hidden_hwnds.drain(..) {
+            let hwnd = HWND(raw as *mut c_void);
+            if IsWindow(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+}
+
+unsafe fn sync_hide_osd_timer(hwnd: HWND, enabled: bool) {
+    if enabled {
+        let _ = SetTimer(hwnd, TIMER_HIDE_OSD_ID, HIDE_OSD_POLL_MS, None);
+    } else {
+        let _ = KillTimer(hwnd, TIMER_HIDE_OSD_ID);
+    }
+}
+
 pub fn apply_start_with_windows(enabled: bool) {
     let run_key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let value_name = w!("RustyVolumeMeter");
@@ -484,6 +591,7 @@ struct Win32Host {
     mixer_orbit_anchor_xy: Option<(i32, i32)>,
     outside_lbtn_was_down: bool,
     outside_rbtn_was_down: bool,
+    osd_hider: WindowsOsdHider,
     mixer_bg_w: i32,
     mixer_bg_h: i32,
     mixer_pixels: Vec<u32>,
@@ -563,6 +671,7 @@ impl Win32Host {
             mixer_orbit_anchor_xy: None,
             outside_lbtn_was_down: false,
             outside_rbtn_was_down: false,
+            osd_hider: WindowsOsdHider::new(),
             mixer_bg_w: MIXER_W + BG_PAD * 2,
             mixer_bg_h: MIXER_MAX_CANVAS_H + BG_PAD * 2,
             mixer_pixels: Vec::new(),
@@ -1216,6 +1325,20 @@ pub fn run_osd_app() {
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         let _ = SetTimer(hwnd, TIMER_GESTURE_ID, GESTURE_POLL_MS, None);
+        let hide_win_osd = HOST.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|h| h.engine.settings.hide_windows_osd)
+                .unwrap_or(false)
+        });
+        sync_hide_osd_timer(hwnd, hide_win_osd);
+        if hide_win_osd {
+            HOST.with(|cell| {
+                if let Some(ref mut h) = *cell.borrow_mut() {
+                    h.osd_hider.hide_if_found();
+                }
+            });
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -1223,10 +1346,12 @@ pub fn run_osd_app() {
             DispatchMessageW(&msg);
         }
 
+        let _ = KillTimer(hwnd, TIMER_HIDE_OSD_ID);
         let _ = KillTimer(hwnd, TIMER_GESTURE_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         HOST.with(|cell| {
             if let Some(mut h) = cell.borrow_mut().take() {
+                h.osd_hider.restore_all();
                 h.audio = None;
                 h.destroy_dib();
             }
@@ -1260,6 +1385,9 @@ unsafe extern "system" fn wnd_proc(
                             return;
                         };
                         let was_visible = host.engine.visible;
+                        if host.engine.settings.hide_windows_osd {
+                            host.osd_hider.hide_if_found();
+                        }
                         let (s, t) = host.engine.on_external_volume(vol, muted);
                         if s && !was_visible {
                             host.spawned_by_gesture = false;
@@ -1295,6 +1423,12 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(ref mut host) = *guard {
                         host.engine.apply_settings(new_settings);
                         apply_start_with_windows(new_settings.start_with_windows);
+                        sync_hide_osd_timer(hwnd, new_settings.hide_windows_osd);
+                        if new_settings.hide_windows_osd {
+                            host.osd_hider.hide_if_found();
+                        } else {
+                            host.osd_hider.restore_all();
+                        }
                         host.gesture.apply_config(
                             new_settings.gesture_min_turns,
                             new_settings.gesture_max_turns,
@@ -1657,6 +1791,16 @@ unsafe extern "system" fn wnd_proc(
                 if need_timer {
                     let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
                 }
+            } else if wparam.0 == TIMER_HIDE_OSD_ID {
+                HOST.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut host) = *guard {
+                            if host.engine.settings.hide_windows_osd {
+                                host.osd_hider.hide_if_found();
+                            }
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }

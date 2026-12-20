@@ -31,7 +31,7 @@ use super::windows::apply_start_with_windows;
 use super::{notify_osd_settings_changed, trigger_osd_test};
 
 const WIN_W: i32 = 456;
-const WIN_H: i32 = 650;
+const WIN_H: i32 = 676;
 
 // BGR COLORREF palette matching the dark LiquidGlass OSD
 const CLR_BG: COLORREF = COLORREF(0x001D1512);         // #12151D
@@ -69,6 +69,7 @@ const ID_CHK_DIR_BOTH: usize = 118;
 const ID_CHK_DIR_LEFT: usize = 119;
 const ID_CHK_DIR_RIGHT: usize = 120;
 const ID_CHK_AUTOSTART: usize = 121;
+const ID_CHK_HIDE_WIN_OSD: usize = 122;
 
 struct SettingsUi {
     chk_cpu: HWND,
@@ -76,6 +77,7 @@ struct SettingsUi {
     chk_no_refract: HWND,
     chk_gaming: HWND,
     chk_autostart: HWND,
+    chk_hide_win_osd: HWND,
     chk_gesture_enabled: HWND,
     chk_gesture_gaming: HWND,
     chk_gesture_strict: HWND,
@@ -275,6 +277,7 @@ unsafe fn sync_controls_and_apply(ui: &mut SettingsUi, message_prefix: &str) {
         ui.chk_no_refract,
         ui.chk_gaming,
         ui.chk_autostart,
+        ui.chk_hide_win_osd,
         ui.chk_gesture_enabled,
         ui.chk_gesture_gaming,
         ui.chk_gesture_strict,
@@ -329,46 +332,47 @@ unsafe extern "system" fn settings_wnd_proc(
             let chk_gaming = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Ultra Lightweight / Gaming Mode"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 32, 234, 376, 22, ID_CHK_GAMING, font_body);
             let lbl_card2_desc = create_ctrl(hwnd, hinst, w!("STATIC"), w!("Disables blur, capture, caustics & 3D tilt for lowest overhead."), 0x0080, 56, 257, 356, 18, 0, font_muted);
             let chk_autostart = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Start with Windows"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 32, 278, 376, 22, ID_CHK_AUTOSTART, font_body);
+            let chk_hide_win_osd = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Hide Windows volume OSD (Win10/11)"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 32, 304, 376, 22, ID_CHK_HIDE_WIN_OSD, font_body);
 
             // Card 3: Circle Gesture (Beta)
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Circle Gesture (Beta)"), 0, 32, 328, 220, 18, 0, font_bold);
-            let chk_gesture_enabled = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Enable circle mouse gesture"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 32, 350, 260, 22, ID_CHK_GESTURE_ENABLED, font_body);
-            let chk_gesture_gaming = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Active while gaming (fullscreen)"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 32, 376, 290, 22, ID_CHK_GESTURE_GAMING, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Circle Gesture (Beta)"), 0, 32, 354, 220, 18, 0, font_bold);
+            let chk_gesture_enabled = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Enable circle mouse gesture"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 32, 376, 260, 22, ID_CHK_GESTURE_ENABLED, font_body);
+            let chk_gesture_gaming = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Active while gaming (fullscreen)"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 32, 402, 290, 22, ID_CHK_GESTURE_GAMING, font_body);
 
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Direction:"), 0, 32, 406, 72, 20, 0, font_body);
-            let chk_dir_both = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Left / Right"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 108, 404, 104, 22, ID_CHK_DIR_BOTH, font_body);
-            let chk_dir_left = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Only Left"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 218, 404, 88, 22, ID_CHK_DIR_LEFT, font_body);
-            let chk_dir_right = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Only Right"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 312, 404, 98, 22, ID_CHK_DIR_RIGHT, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Direction:"), 0, 32, 432, 72, 20, 0, font_body);
+            let chk_dir_both = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Left / Right"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 108, 430, 104, 22, ID_CHK_DIR_BOTH, font_body);
+            let chk_dir_left = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Only Left"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 218, 430, 88, 22, ID_CHK_DIR_LEFT, font_body);
+            let chk_dir_right = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Only Right"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 312, 430, 98, 22, ID_CHK_DIR_RIGHT, font_body);
 
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Turns (1-10) min:"), 0, 32, 436, 108, 20, 0, font_body);
-            let edt_turns_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("2"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 142, 434, 42, 22, ID_EDT_TURNS_MIN, font_body);
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("max:"), 0, 192, 436, 34, 20, 0, font_body);
-            let edt_turns_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("3"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 226, 434, 42, 22, ID_EDT_TURNS_MAX, font_body);
-            let chk_gesture_strict = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Strict (min only)"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 278, 434, 134, 22, ID_CHK_GESTURE_STRICT, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Turns (1-10) min:"), 0, 32, 462, 108, 20, 0, font_body);
+            let edt_turns_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("2"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 142, 460, 42, 22, ID_EDT_TURNS_MIN, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("max:"), 0, 192, 462, 34, 20, 0, font_body);
+            let edt_turns_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("3"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 226, 460, 42, 22, ID_EDT_TURNS_MAX, font_body);
+            let chk_gesture_strict = create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Strict (min only)"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 278, 460, 134, 22, ID_CHK_GESTURE_STRICT, font_body);
 
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min circle size (px):"), 0, 32, 466, 150, 20, 0, font_body);
-            let edt_gesture_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("42"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 464, 68, 22, ID_EDT_GESTURE_MIN, font_body);
-            let lbl_card3_h1 = create_ctrl(hwnd, hinst, w!("STATIC"), w!("(20-300, smaller ignored)"), 0, 266, 467, 148, 18, 0, font_muted);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min circle size (px):"), 0, 32, 492, 150, 20, 0, font_body);
+            let edt_gesture_min = create_ctrl(hwnd, hinst, w!("EDIT"), w!("42"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 490, 68, 22, ID_EDT_GESTURE_MIN, font_body);
+            let lbl_card3_h1 = create_ctrl(hwnd, hinst, w!("STATIC"), w!("(20-300, smaller ignored)"), 0, 266, 493, 148, 18, 0, font_muted);
 
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Max circle size (px):"), 0, 32, 494, 150, 20, 0, font_body);
-            let edt_gesture_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("520"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 492, 68, 22, ID_EDT_GESTURE_MAX, font_body);
-            let lbl_card3_h2 = create_ctrl(hwnd, hinst, w!("STATIC"), w!("(80-1200, larger ignored)"), 0, 266, 495, 148, 18, 0, font_muted);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Max circle size (px):"), 0, 32, 520, 150, 20, 0, font_body);
+            let edt_gesture_max = create_ctrl(hwnd, hinst, w!("EDIT"), w!("520"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 518, 68, 22, ID_EDT_GESTURE_MAX, font_body);
+            let lbl_card3_h2 = create_ctrl(hwnd, hinst, w!("STATIC"), w!("(80-1200, larger ignored)"), 0, 266, 521, 148, 18, 0, font_muted);
 
-            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min speed (px/s):"), 0, 32, 522, 150, 20, 0, font_body);
-            let edt_gesture_speed = create_ctrl(hwnd, hinst, w!("EDIT"), w!("220"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 520, 68, 22, ID_EDT_GESTURE_SPEED, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Apply"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 268, 518, 74, 25, ID_BTN_APPLY_GESTURE, font_body);
+            create_ctrl(hwnd, hinst, w!("STATIC"), w!("Min speed (px/s):"), 0, 32, 548, 150, 20, 0, font_body);
+            let edt_gesture_speed = create_ctrl(hwnd, hinst, w!("EDIT"), w!("220"), WS_BORDER.0 | WS_TABSTOP.0 | ES_NUMBER as u32, 190, 546, 68, 22, ID_EDT_GESTURE_SPEED, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Apply"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 268, 544, 74, 25, ID_BTN_APPLY_GESTURE, font_body);
 
-            let lbl_status = create_ctrl(hwnd, hinst, w!("STATIC"), w!("Ready."), 0, 20, 564, 402, 18, ID_LBL_STATUS, font_muted);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Test OSD"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 18, 586, 100, 30, ID_BTN_TEST, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Reset Defaults"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 126, 586, 114, 30, ID_BTN_RESET, font_body);
-            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Close"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 326, 586, 96, 30, ID_BTN_CLOSE, font_body);
+            let lbl_status = create_ctrl(hwnd, hinst, w!("STATIC"), w!("Ready."), 0, 20, 590, 402, 18, ID_LBL_STATUS, font_muted);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Test OSD"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 18, 612, 100, 30, ID_BTN_TEST, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Reset Defaults"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 126, 612, 114, 30, ID_BTN_RESET, font_body);
+            create_ctrl(hwnd, hinst, w!("BUTTON"), w!("Close"), BS_OWNERDRAW as u32 | WS_TABSTOP.0, 326, 612, 96, 30, ID_BTN_CLOSE, font_body);
 
             // Keep unused BS_GROUPBOX import clean if needed
             let _ = BS_GROUPBOX;
 
             let settings = load_settings();
             let mut ui = SettingsUi {
-                chk_cpu, chk_gpu, chk_no_refract, chk_gaming, chk_autostart,
+                chk_cpu, chk_gpu, chk_no_refract, chk_gaming, chk_autostart, chk_hide_win_osd,
                 chk_gesture_enabled, chk_gesture_gaming, chk_gesture_strict,
                 chk_dir_both, chk_dir_left, chk_dir_right,
                 edt_turns_min, edt_turns_max,
@@ -387,8 +391,8 @@ unsafe extern "system" fn settings_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             // Draw sleek rounded dark cards behind each section
             draw_rounded_rect(hdc, &RECT { left: 18, top: 72, right: 422, bottom: 170 }, 12, CLR_CARD, CLR_CARD_BORDER);
-            draw_rounded_rect(hdc, &RECT { left: 18, top: 178, right: 422, bottom: 308 }, 12, CLR_CARD, CLR_CARD_BORDER);
-            draw_rounded_rect(hdc, &RECT { left: 18, top: 318, right: 422, bottom: 554 }, 12, CLR_CARD, CLR_CARD_BORDER);
+            draw_rounded_rect(hdc, &RECT { left: 18, top: 178, right: 422, bottom: 334 }, 12, CLR_CARD, CLR_CARD_BORDER);
+            draw_rounded_rect(hdc, &RECT { left: 18, top: 344, right: 422, bottom: 580 }, 12, CLR_CARD, CLR_CARD_BORDER);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -404,6 +408,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             ID_CHK_NO_REFRACT => draw_owner_checkbox(dis, "Remove edge refraction effect", ui.settings.disable_refraction, ui.font_body),
                             ID_CHK_GAMING => draw_owner_checkbox(dis, "Ultra Lightweight / Gaming Mode", ui.settings.gaming_mode, ui.font_body),
                             ID_CHK_AUTOSTART => draw_owner_checkbox(dis, "Start with Windows", ui.settings.start_with_windows, ui.font_body),
+                            ID_CHK_HIDE_WIN_OSD => draw_owner_checkbox(dis, "Hide Windows volume OSD (Win10/11)", ui.settings.hide_windows_osd, ui.font_body),
                             ID_CHK_GESTURE_ENABLED => draw_owner_checkbox(dis, "Enable circle mouse gesture", ui.settings.gesture_enabled, ui.font_body),
                             ID_CHK_GESTURE_GAMING => draw_owner_checkbox(dis, "Active while gaming (fullscreen)", ui.settings.gesture_active_while_gaming, ui.font_body),
                             ID_CHK_GESTURE_STRICT => draw_owner_checkbox(dis, "Strict (min only)", ui.settings.gesture_strict_turns, ui.font_body),
@@ -479,6 +484,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 ID_CHK_NO_REFRACT => { ui.settings.disable_refraction = !ui.settings.disable_refraction; sync_controls_and_apply(ui, "Saved"); }
                                 ID_CHK_GAMING => { ui.settings.gaming_mode = !ui.settings.gaming_mode; sync_controls_and_apply(ui, "Saved"); }
                                 ID_CHK_AUTOSTART => { ui.settings.start_with_windows = !ui.settings.start_with_windows; sync_controls_and_apply(ui, "Saved startup setting"); }
+                                ID_CHK_HIDE_WIN_OSD => { ui.settings.hide_windows_osd = !ui.settings.hide_windows_osd; sync_controls_and_apply(ui, "Saved Windows OSD setting"); }
                                 ID_CHK_GESTURE_ENABLED => {
                                     ui.settings.gesture_enabled = !ui.settings.gesture_enabled;
                                     sync_controls_and_apply(ui, "Saved gesture toggle");
