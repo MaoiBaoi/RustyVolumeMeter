@@ -1,3 +1,4 @@
+pub mod gesture;
 pub mod ico;
 pub mod overlay_ui;
 pub mod png;

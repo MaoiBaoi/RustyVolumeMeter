@@ -39,8 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
     CS_HREDRAW, CS_VREDRAW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_INFORMATION, IMAGE_ICON,
     LR_DEFAULTCOLOR, MA_NOACTIVATE, MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE,
-    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SPI_GETWORKAREA,
-    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN,
+    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYICON, SM_CYSCREEN, SM_CYSMICON,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CAPTURECHANGED,
     WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
@@ -48,7 +49,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{load_settings, save_settings};
-use crate::core::{OsdEngine, BAR_W, BAR_X, BG_H, BG_PAD, BG_W, CANVAS_H, CANVAS_W, PILL_H, PILL_W};
+use crate::core::gesture::CircleGestureDetector;
+use crate::core::{
+    OsdEngine, BAR_H, BAR_W, BAR_X, BAR_Y, BG_H, BG_PAD, BG_W, CANVAS_H, CANVAS_W, PILL_H, PILL_W,
+};
 
 const OSD_CLASS: PCWSTR = w!("RustyVolumeMeterCrossOsdWnd");
 const WM_APP_AUDIO: u32 = WM_APP + 1;
@@ -58,6 +62,8 @@ const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 10;
 const WM_APP_TEST_OSD: u32 = WM_APP + 11;
 
 const TIMER_ANIM_ID: usize = 1;
+const TIMER_GESTURE_ID: usize = 2;
+const GESTURE_POLL_MS: u32 = 30;
 const CMD_EXIT: usize = 1001;
 const CMD_TOGGLE_BLUR: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
@@ -346,6 +352,7 @@ struct Win32Host {
     win_left: i32,
     win_top: i32,
     engine: OsdEngine,
+    gesture: CircleGestureDetector,
     audio: Option<AudioController>,
     dib_dc: HDC,
     dib_bmp: HBITMAP,
@@ -364,6 +371,7 @@ impl Win32Host {
             win_left: 0,
             win_top: 0,
             engine: OsdEngine::new(load_settings()),
+            gesture: CircleGestureDetector::new(),
             audio: None,
             dib_dc: HDC::default(),
             dib_bmp: HBITMAP::default(),
@@ -459,6 +467,31 @@ impl Win32Host {
         }
         self.win_left = work.left + (work.right - work.left - CANVAS_W) / 2;
         self.win_top = work.bottom - CANVAS_H - 16;
+    }
+
+    unsafe fn position_window_at_cursor(&mut self, cursor_x: i32, cursor_y: i32, vol: f32, muted: bool) {
+        let fill_ratio = if muted { 0.0 } else { vol.clamp(0.0, 1.0) };
+        let cap_w = 25.0f32;
+        let half_cap = cap_w * 0.5;
+        let cap_cx = BAR_X as f32 + half_cap + (BAR_W as f32 - cap_w) * fill_ratio;
+        let cap_cy = BAR_Y as f32 + BAR_H as f32 * 0.5;
+        let pill_ox = (CANVAS_W - PILL_W) as f32 * 0.5;
+        let pill_oy = (CANVAS_H - PILL_H) as f32 * 0.5;
+        let knob_client_x = (pill_ox + cap_cx).round() as i32;
+        let knob_client_y = (pill_oy + cap_cy).round() as i32;
+
+        let vs_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vs_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vs_w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(GetSystemMetrics(SM_CXSCREEN));
+        let vs_h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(GetSystemMetrics(SM_CYSCREEN));
+
+        let min_x = vs_left + 4;
+        let max_x = (vs_left + vs_w - CANVAS_W - 4).max(min_x);
+        let min_y = vs_top + 4;
+        let max_y = (vs_top + vs_h - CANVAS_H - 4).max(min_y);
+
+        self.win_left = (cursor_x - knob_client_x).clamp(min_x, max_x);
+        self.win_top = (cursor_y - knob_client_y).clamp(min_y, max_y);
     }
 
     unsafe fn apply_display_affinity(&self) {
@@ -561,6 +594,25 @@ impl Win32Host {
             }
             self.present_frame();
         }
+        (need_show, need_timer)
+    }
+
+    unsafe fn trigger_show_at_cursor(
+        &mut self,
+        cursor_x: i32,
+        cursor_y: i32,
+        vol: f32,
+        muted: bool,
+    ) -> (bool, bool) {
+        self.position_window_at_cursor(cursor_x, cursor_y, vol, muted);
+        let (need_show, need_timer) = self.engine.show_volume(vol, muted, 0);
+        // Keep the OSD around slightly longer after a gesture spawn so it's easy to grab & drag.
+        self.engine.hold_remaining_ms = 2200.0;
+        self.engine.frame_dirty = true;
+        if !self.engine.settings.gaming_mode {
+            self.capture_background(true);
+        }
+        self.present_frame();
         (need_show, need_timer)
     }
 }
@@ -669,6 +721,7 @@ pub fn run_osd_app() {
         let copy_len = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        let _ = SetTimer(hwnd, TIMER_GESTURE_ID, GESTURE_POLL_MS, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -676,6 +729,7 @@ pub fn run_osd_app() {
             DispatchMessageW(&msg);
         }
 
+        let _ = KillTimer(hwnd, TIMER_GESTURE_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         HOST.with(|cell| {
             if let Some(mut h) = cell.borrow_mut().take() {
@@ -835,6 +889,44 @@ unsafe extern "system" fn wnd_proc(
                 if need_hide {
                     let _ = KillTimer(hwnd, TIMER_ANIM_ID);
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            } else if wparam.0 == TIMER_GESTURE_ID {
+                let mut need_show = false;
+                let mut need_timer = false;
+                let mut timer_ms = 8u32;
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    HOST.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(ref mut host) = *guard {
+                                if host.engine.is_dragging {
+                                    host.gesture.reset();
+                                    return;
+                                }
+                                let now_ms = host.engine.elapsed_ms();
+                                if host.gesture.push(pt.x as f32, pt.y as f32, now_ms) {
+                                    let (vol, muted) = if host.engine.initialized {
+                                        (host.engine.last_vol, host.engine.last_muted)
+                                    } else {
+                                        (host.engine.display_vol, host.engine.muted)
+                                    };
+                                    let (s, t) =
+                                        host.trigger_show_at_cursor(pt.x, pt.y, vol, muted);
+                                    need_show = s;
+                                    need_timer = t;
+                                    if host.engine.settings.gaming_mode {
+                                        timer_ms = 33;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                if need_show {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                if need_timer {
+                    let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
                 }
             }
             LRESULT(0)
