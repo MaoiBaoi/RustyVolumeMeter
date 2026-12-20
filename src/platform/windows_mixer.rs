@@ -20,8 +20,13 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, I
 
 use crate::core::mixer_ui::AppAudioItem;
 
+struct CachedProcInfo {
+    icon: Option<(Vec<u32>, u32)>,
+    is_wallpaper_engine: bool,
+}
+
 pub struct WindowsMixer {
-    icon_cache: HashMap<u32, Option<(Vec<u32>, u32)>>,
+    proc_cache: HashMap<u32, CachedProcInfo>,
 }
 
 impl Default for WindowsMixer {
@@ -33,7 +38,7 @@ impl Default for WindowsMixer {
 impl WindowsMixer {
     pub fn new() -> Self {
         Self {
-            icon_cache: HashMap::new(),
+            proc_cache: HashMap::new(),
         }
     }
 
@@ -96,26 +101,37 @@ impl WindowsMixer {
             }
         }
 
-        // Collect items: currently active sessions first, then inactive, system sounds last.
-        let mut entries: Vec<(u32, f32, bool, bool)> = active_map
+        // Collect items: active sessions first, then inactive, system sounds last,
+        // and Wallpaper Engine always pinned to the very bottom position.
+        let mut entries: Vec<(u32, f32, bool, bool, bool)> = active_map
             .into_iter()
-            .map(|(pid, (vol, muted, active))| (pid, vol, muted, active))
+            .map(|(pid, (vol, muted, active))| {
+                let is_wp = if pid == 0 {
+                    false
+                } else {
+                    self.proc_cache
+                        .entry(pid)
+                        .or_insert_with(|| extract_process_info(pid))
+                        .is_wallpaper_engine
+                };
+                (pid, vol, muted, active, is_wp)
+            })
             .collect();
         entries.sort_by(|a, b| {
             let a_sys = a.0 == 0;
             let b_sys = b.0 == 0;
-            b.3.cmp(&a.3).then(a_sys.cmp(&b_sys)).then(a.0.cmp(&b.0))
+            a.4.cmp(&b.4)
+                .then(b.3.cmp(&a.3))
+                .then(a_sys.cmp(&b_sys))
+                .then(a.0.cmp(&b.0))
         });
 
         let mut out = Vec::with_capacity(entries.len());
-        for (pid, volume, muted, _) in entries {
+        for (pid, volume, muted, _, _) in entries {
             let cached = if pid == 0 {
                 None
             } else {
-                self.icon_cache
-                    .entry(pid)
-                    .or_insert_with(|| extract_process_icon_argb(pid))
-                    .clone()
+                self.proc_cache.get(&pid).and_then(|c| c.icon.clone())
             };
             let (icon_argb, icon_size) = match cached {
                 Some((px, sz)) => (Some(px), sz),
@@ -199,8 +215,29 @@ impl WindowsMixer {
     }
 }
 
-unsafe fn extract_process_icon_argb(pid: u32) -> Option<(Vec<u32>, u32)> {
-    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+fn is_wallpaper_engine_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let exe = lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(lower.as_str());
+    matches!(
+        exe,
+        "wallpaper32.exe"
+            | "wallpaper64.exe"
+            | "webwallpaper32.exe"
+            | "webwallpaper64.exe"
+    ) || lower.contains("\\wallpaper_engine\\")
+        || lower.contains("/wallpaper_engine/")
+}
+
+unsafe fn extract_process_info(pid: u32) -> CachedProcInfo {
+    let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return CachedProcInfo {
+            icon: None,
+            is_wallpaper_engine: false,
+        };
+    };
     let mut path_buf = vec![0u16; 512];
     let mut len = path_buf.len() as u32;
     let ok = QueryFullProcessImageNameW(
@@ -211,9 +248,14 @@ unsafe fn extract_process_icon_argb(pid: u32) -> Option<(Vec<u32>, u32)> {
     );
     let _ = CloseHandle(handle);
     if ok.is_err() || len == 0 {
-        return None;
+        return CachedProcInfo {
+            icon: None,
+            is_wallpaper_engine: false,
+        };
     }
     path_buf.truncate(len as usize);
+    let path_str = String::from_utf16_lossy(&path_buf);
+    let is_wallpaper_engine = is_wallpaper_engine_path(&path_str);
     path_buf.push(0);
 
     let mut shfi = SHFILEINFOW::default();
@@ -224,12 +266,17 @@ unsafe fn extract_process_icon_argb(pid: u32) -> Option<(Vec<u32>, u32)> {
         std::mem::size_of::<SHFILEINFOW>() as u32,
         SHGFI_ICON | SHGFI_LARGEICON,
     );
-    if res == 0 || shfi.hIcon.0.is_null() {
-        return None;
+    let icon = if res == 0 || shfi.hIcon.0.is_null() {
+        None
+    } else {
+        let px = hicon_to_argb(shfi.hIcon);
+        let _ = DestroyIcon(shfi.hIcon);
+        px
+    };
+    CachedProcInfo {
+        icon,
+        is_wallpaper_engine,
     }
-    let px = hicon_to_argb(shfi.hIcon);
-    let _ = DestroyIcon(shfi.hIcon);
-    px
 }
 
 unsafe fn hicon_to_argb(hicon: HICON) -> Option<(Vec<u32>, u32)> {
