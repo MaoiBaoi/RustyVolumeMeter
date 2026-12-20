@@ -17,6 +17,9 @@ pub const MIXER_APPS_TOP: i32 = MIXER_DIVIDER_Y + 9; // relative to pill top (58
 pub const MIXER_PILL_H_EXPANDED: i32 = MIXER_APPS_TOP + (MAX_VISIBLE_APPS as i32) * MIXER_ROW_H + 10; // 220
 pub const MIXER_MAX_CANVAS_H: i32 = MIXER_OY + MIXER_PILL_H_EXPANDED + 18; // 258
 pub const MIXER_BAR_W: i32 = 142;
+pub const MIXER_SB_TOP: f32 = MIXER_APPS_TOP as f32 + 16.0;
+pub const MIXER_SB_BOTTOM: f32 = MIXER_PILL_H_EXPANDED as f32 - 30.0;
+pub const MIXER_SB_CENTER_X: f32 = PILL_W as f32 - 6.75;
 
 #[derive(Clone, Debug)]
 pub struct AppAudioItem {
@@ -88,6 +91,34 @@ pub fn volume_for_mixer_x(client_x: i32, is_master: bool) -> f32 {
     ((px - BAR_X as f32 - half_cap) / usable).clamp(0.0, 1.0)
 }
 
+/// Returns true when the cursor is hovering/clicking the scrollbar grab zone.
+pub fn is_over_scrollbar(client_x: i32, client_y: i32, pill_h: i32, total_apps: usize) -> bool {
+    if total_apps <= MAX_VISIBLE_APPS || pill_h <= MIXER_APPS_TOP + 54 {
+        return false;
+    }
+    let px = client_x as f32 - MIXER_OX as f32;
+    let py = client_y as f32 - MIXER_OY as f32;
+    px >= PILL_W as f32 - 15.0
+        && px <= PILL_W as f32 + 1.0
+        && py >= MIXER_SB_TOP - 6.0
+        && py <= MIXER_SB_BOTTOM + 6.0
+}
+
+/// Maps a client Y position along the mixer scrollbar track to the scroll row index.
+pub fn scroll_index_for_mixer_y(client_y: i32, total_apps: usize) -> usize {
+    let max_scroll = total_apps.saturating_sub(MAX_VISIBLE_APPS);
+    if max_scroll == 0 {
+        return 0;
+    }
+    let py = client_y as f32 - MIXER_OY as f32;
+    let track_h = (MIXER_SB_BOTTOM - MIXER_SB_TOP).max(40.0);
+    let ratio = (MAX_VISIBLE_APPS as f32 / total_apps as f32).clamp(0.20, 1.0);
+    let thumb_h = (track_h * ratio).max(20.0);
+    let travel = (track_h - thumb_h).max(1.0);
+    let frac = ((py - (MIXER_SB_TOP + thumb_h * 0.5)) / travel).clamp(0.0, 1.0);
+    (frac * max_scroll as f32).round() as usize
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_mixer_frame(
     out_pixels: &mut [u32],
@@ -107,6 +138,7 @@ pub fn render_mixer_frame(
     apps: &[AppAudioItem],
     scroll_offset: usize,
     active_row: Option<usize>,
+    scrollbar_hover: f32,
 ) -> i32 {
     let t = expand_t.clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t).powi(3);
@@ -575,22 +607,38 @@ pub fn render_mixer_frame(
         );
     }
 
-    // 4. Right-edge scrollbar indicator when more than 4 apps exist (cleanly inset from rounded corners)
+    // 4. Right-edge draggable scrollbar with smooth hover expansion (centered on track axis)
     if apps.len() > MAX_VISIBLE_APPS && pill_h > MIXER_APPS_TOP + 54 {
-        let track_top = MIXER_APPS_TOP as f32 + 16.0;
-        let track_bottom = MIXER_PILL_H_EXPANDED as f32 - 30.0;
+        let h_t = scrollbar_hover.clamp(0.0, 1.0);
+        let track_top = MIXER_SB_TOP - 2.0 * h_t;
+        let track_bottom = MIXER_SB_BOTTOM + 2.0 * h_t;
         let track_h = (track_bottom - track_top).max(40.0);
-        let track_x = (PILL_W - 8) as f32;
-        let sb_track_col: u32 = if light_bg && !gaming_mode { 0x1A000000 } else { 0x1EFFFFFF };
-        let sb_thumb_col: u32 = if light_bg && !gaming_mode { 0x6A202430 } else { 0x8CE6ECF8 };
-        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, track_top, 2.5, track_h, 1.25, sb_track_col);
+        let sb_w = 2.5 + 3.0 * h_t;
+        let sb_r = sb_w * 0.5;
+        let track_x = MIXER_SB_CENTER_X - sb_r;
+
+        let sb_track_col: u32 = if light_bg && !gaming_mode {
+            let a = (0x1A as f32 + (0x2E - 0x1A) as f32 * h_t).round() as u32;
+            (a << 24) | 0x000000
+        } else {
+            let a = (0x1E as f32 + (0x34 - 0x1E) as f32 * h_t).round() as u32;
+            (a << 24) | 0xFFFFFF
+        };
+        let sb_thumb_col: u32 = if light_bg && !gaming_mode {
+            let a = (0x6A as f32 + (0xB0 - 0x6A) as f32 * h_t).round() as u32;
+            (a << 24) | 0x202430
+        } else {
+            let a = (0x8C as f32 + (0xD8 - 0x8C) as f32 * h_t).round() as u32;
+            (a << 24) | 0xE6ECF8
+        };
+        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, track_top, sb_w, track_h, sb_r, sb_track_col);
 
         let ratio = (MAX_VISIBLE_APPS as f32 / apps.len() as f32).clamp(0.20, 1.0);
         let thumb_h = (track_h * ratio).max(20.0);
         let travel = (track_h - thumb_h).max(0.0);
         let pos_frac = if max_scroll > 0 { scroll as f32 / max_scroll as f32 } else { 0.0 };
         let thumb_y = track_top + travel * pos_frac;
-        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, thumb_y, 2.5, thumb_h, 1.25, sb_thumb_col);
+        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, thumb_y, sb_w, thumb_h, sb_r, sb_thumb_col);
     }
 
     // 5. Downsample 2x SS pill into out_pixels at (MIXER_OX, MIXER_OY)
