@@ -6,12 +6,12 @@
 </div>
 
 <p align="center">
-  <img src="docs/preview.gif" alt="RustyVolumeMeter LiquidGlass OSD animated preview (Dark &amp; Light adaptive)" width="520" /><br />
-  <sub><b>LiquidGlass Mode (Default)</b> — Live backdrop blur, chromatic edge refraction, 3D micro-tilt &amp; mute toggle across dark &amp; light desktops</sub>
+  <img src="docs/preview.gif" alt="RustyVolumeMeter LiquidGlass OSD animated preview" width="520" /><br />
+  <sub><b>LiquidGlass Mode (Default)</b> — Live backdrop blur, chromatic edge refraction, 3D micro-tilt &amp; mute toggle (adapts to dark &amp; light desktops)</sub>
 </p>
 
 <p align="center">
-  <img src="docs/preview_gaming.png" alt="RustyVolumeMeter Ultra Lightweight Gaming Mode preview (Dark &amp; Light)" width="520" /><br />
+  <img src="docs/preview_gaming.gif" alt="RustyVolumeMeter Ultra Lightweight Gaming Mode animated preview" width="520" /><br />
   <sub><b>Ultra Lightweight / Gaming Mode</b> — <code>0.27 ms</code> render time, <code>~0.00%</code> CPU (skips screen capture, blur, caustics &amp; 3D tilt)</sub>
 </p>
 
@@ -106,8 +106,8 @@ RustyVolumeMeterSettings --reset --test
 ├── .github/workflows/ci-release.yml   # Multi-OS CI & release packaging (Win/macOS/Linux)
 ├── assets/                            # Transparent 512x512 PNG & Hybrid DIB+PNG .ico assets
 ├── docs/
-│   ├── preview.gif                    # Animated LiquidGlass Dark/Light & Mute showcase
-│   ├── preview_gaming.png             # Ultra Lightweight / Gaming Mode showcase
+│   ├── preview.gif                    # Animated LiquidGlass Mode showcase
+│   ├── preview_gaming.gif             # Animated Ultra Lightweight / Gaming Mode showcase
 │   ├── preview.png                    # Generated pure-Rust OSD showcase preview
 │   └── VOICEMEETER_INTEGRATION.md     # Drop-in AudioBackend notes for VoiceMeeter
 ├── packaging/
