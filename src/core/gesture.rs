@@ -33,15 +33,19 @@ impl Default for CircleGestureDetector {
 
 impl CircleGestureDetector {
     /// Pause longer than this ends the current continuous motion.
-    const MAX_GAP_MS: u64 = 240;
+    const MAX_GAP_MS: u64 = 220;
     /// Minimum cursor travel between consecutive recorded samples (filters jitter).
     const MIN_STEP_PX: f32 = 7.0;
     /// Cooldown after a successful trigger or canceled excess-circle spin.
     const COOLDOWN_MS: u64 = 1200;
-    /// Minimum fraction of turning energy in the dominant direction (rejects figure-8/zigzags).
-    const MIN_DIR_CONSISTENCY: f32 = 0.78;
-    /// Max aspect ratio so slightly oval human circles pass while flat lines fail.
-    const MAX_ASPECT_RATIO: f32 = 2.75;
+    /// Minimum fraction of turning energy in the dominant direction (rejects figure-8/zigzags/UI swoops).
+    const MIN_DIR_CONSISTENCY: f32 = 0.86;
+    /// Max aspect ratio so slightly oval human circles pass while elongated swoops fail.
+    const MAX_ASPECT_RATIO: f32 = 2.05;
+    /// Maximum relative radius standard deviation (std_dev / avg_radius) for circularity.
+    const MAX_RADIAL_CV: f32 = 0.29;
+    /// Maximum allowed per-step turning angle (rejects sharp corners & hairpin reversals).
+    const MAX_STEP_TURN_RAD: f32 = 1.45;
 
     pub fn new() -> Self {
         Self {
@@ -102,7 +106,7 @@ impl CircleGestureDetector {
     }
 
     fn window_ms(&self) -> u64 {
-        (950 + self.effective_max_turns() as u64 * 600).clamp(1600, 6800)
+        (650 + self.effective_max_turns() as u64 * 520).clamp(1300, 4800)
     }
 
     pub fn reset(&mut self) {
@@ -184,7 +188,7 @@ impl CircleGestureDetector {
             let dot = v1x * v2x + v1y * v2y;
             let dtheta = cross.atan2(dot);
 
-            if dtheta.abs() < 2.8 {
+            if dtheta.abs() < Self::MAX_STEP_TURN_RAD {
                 net_angle += dtheta;
                 abs_angle += dtheta.abs();
             }
@@ -210,6 +214,7 @@ impl CircleGestureDetector {
                     && aspect <= Self::MAX_ASPECT_RATIO
                     && path_len >= min_path_px
                     && speed >= self.min_speed_px_s
+                    && self.is_circular_slice(i - 2, path_len, net_angle.abs())
                 {
                     let dir = if net_angle >= 0.0 { 1.0 } else { -1.0 };
                     let dir_ok = match self.direction_mode {
@@ -234,6 +239,84 @@ impl CircleGestureDetector {
         }
 
         None
+    }
+
+    /// Rejects non-circular screen navigation, drifting swoops, corner detours,
+    /// and separate small loops by checking radial consistency, circumference ratio,
+    /// closure, and center stability across both halves of the candidate slice.
+    fn is_circular_slice(&self, start_idx: usize, path_len: f32, abs_net_angle: f32) -> bool {
+        let slice = &self.samples[start_idx..];
+        let n = slice.len();
+        if n < 6 {
+            return false;
+        }
+        let inv_n = 1.0 / n as f32;
+        let cx = slice.iter().map(|s| s.x).sum::<f32>() * inv_n;
+        let cy = slice.iter().map(|s| s.y).sum::<f32>() * inv_n;
+
+        let mut r_sum = 0.0f32;
+        let mut r_sq_sum = 0.0f32;
+        let mut r_min = f32::MAX;
+        for s in slice {
+            let r = (s.x - cx).hypot(s.y - cy);
+            r_sum += r;
+            r_sq_sum += r * r;
+            r_min = r_min.min(r);
+        }
+        let r_avg = r_sum * inv_n;
+        if r_avg < self.min_extent_px * 0.32 {
+            return false;
+        }
+        // No point may dive deep through the interior of the circle.
+        if r_min < r_avg * 0.48 {
+            return false;
+        }
+        let var = (r_sq_sum * inv_n - r_avg * r_avg).max(0.0);
+        let cv = var.sqrt() / r_avg;
+        if cv > Self::MAX_RADIAL_CV {
+            return false;
+        }
+
+        // Circumference sanity: actual path length must roughly match `abs_net_angle * r_avg`.
+        let expected_len = (abs_net_angle * r_avg).max(1.0);
+        let len_ratio = path_len / expected_len;
+        if !(0.62..=1.55).contains(&len_ratio) {
+            return false;
+        }
+
+        // Reject sharp box/UI corners inside the candidate slice.
+        for w in slice.windows(3) {
+            let v1x = w[1].x - w[0].x;
+            let v1y = w[1].y - w[0].y;
+            let v2x = w[2].x - w[1].x;
+            let v2y = w[2].y - w[1].y;
+            let dt = (v1x * v2y - v1y * v2x).atan2(v1x * v2x + v1y * v2y).abs();
+            if dt > Self::MAX_STEP_TURN_RAD {
+                return false;
+            }
+        }
+
+        // Closure: start and end must stay reasonably close (rejects big drifting helices).
+        let first = slice[0];
+        let last = slice[n - 1];
+        if (last.x - first.x).hypot(last.y - first.y) > r_avg * 1.45 {
+            return false;
+        }
+
+        // Center stability (for 2+ turns only; each half of a single turn is a semicircle).
+        if self.min_turns >= 2 {
+            let mid = n / 2;
+            let c1x = slice[..mid].iter().map(|s| s.x).sum::<f32>() / mid as f32;
+            let c1y = slice[..mid].iter().map(|s| s.y).sum::<f32>() / mid as f32;
+            let c2n = (n - mid) as f32;
+            let c2x = slice[mid..].iter().map(|s| s.x).sum::<f32>() / c2n;
+            let c2y = slice[mid..].iter().map(|s| s.y).sum::<f32>() / c2n;
+            let center_drift = (c2x - c1x).hypot(c2y - c1y);
+            if center_drift > r_avg * 0.68 {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -348,5 +431,46 @@ mod tests {
         right_only.apply_config(2, 3, false, GestureDirection::RightOnly, 42, 520, 220);
         assert_eq!(feed_circle_dt(&mut right_only, 2.0, -1.0, 60.0, 60.0, 0, 20), None);
         assert_eq!(feed_circle_dt(&mut right_only, 2.0, 1.0, 60.0, 60.0, 2000, 20), Some(1.0));
+    }
+
+    #[test]
+    fn rejects_drifting_ui_swoop_and_helix() {
+        let mut det = CircleGestureDetector::new();
+        let mut res = None;
+        for i in 0..=60 {
+            let a = (i as f32 / 24.0) * TAU;
+            let x = 300.0 + i as f32 * 5.2 + 55.0 * a.cos();
+            let y = 400.0 + 55.0 * a.sin();
+            if let Some(d) = det.push(x, y, i as u64 * 20) {
+                res = Some(d);
+            }
+        }
+        assert_eq!(res, None);
+    }
+
+    #[test]
+    fn rejects_thin_elongated_banana_swoop() {
+        let mut det = CircleGestureDetector::new();
+        assert_eq!(feed_circle_dt(&mut det, 2.2, 1.0, 130.0, 50.0, 0, 20), None);
+    }
+
+    #[test]
+    fn rejects_lopsided_non_circular_detour() {
+        let mut det = CircleGestureDetector::new();
+        let pts = [
+            (200.0, 200.0), (260.0, 200.0), (320.0, 200.0), (380.0, 200.0),
+            (400.0, 260.0), (420.0, 320.0), (360.0, 330.0), (240.0, 320.0),
+            (180.0, 280.0), (210.0, 220.0), (290.0, 210.0), (390.0, 210.0),
+            (440.0, 250.0), (500.0, 290.0), (480.0, 380.0), (370.0, 410.0),
+            (230.0, 390.0), (140.0, 310.0), (160.0, 220.0), (260.0, 205.0),
+            (370.0, 220.0),
+        ];
+        let mut res = None;
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if let Some(d) = det.push(x, y, i as u64 * 45) {
+                res = Some(d);
+            }
+        }
+        assert_eq!(res, None);
     }
 }
