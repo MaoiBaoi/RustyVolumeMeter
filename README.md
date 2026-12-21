@@ -20,7 +20,7 @@
 1. **Summon at your cursor:** Draw 2 to 3 quick circles with your mouse and pause briefly. The volume pill appears with the slider knob right under your cursor.
 2. **Adjust master volume:** Drag the knob or scroll to change volume, or click the speaker icon to mute.
 3. **Open the per-app mixer:** Right-click the pill to expand individual app sliders (click an app icon to mute, drag or scroll the bar to adjust volume). Height adapts automatically to 1 to 4 active apps; with 5+ apps, use the mouse wheel or drag the hover-expanding right-side scrollbar. Wallpaper Engine is pinned to the bottom row.
-4. **Dismiss:** Click anywhere outside the pill or mixer to fade it out immediately. Without clicking, it auto-hides after `1.5 s` idle (`2.0 s` after moving the mouse inside the mixer).
+4. **Dismiss:** Click anywhere outside the pill or mixer to fade it out immediately, or move the cursor outside either one to auto-hide after a `0.25 s` grace delay. Inside the mixer it auto-hides after `1.0 s` idle following an action or mouse movement (`1.5 s` right after opening without moving). Circle detection pauses while the pill or mixer is visible.
 
 ### Gesture Settings (`RustyVolumeMeterSettings`)
 

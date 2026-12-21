@@ -130,7 +130,79 @@ pub fn mixer_expanded_height_for_apps(app_count: usize) -> i32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Reusable scratch & blurred-backdrop cache so live-blur mixer updates avoid per-frame
+/// heap allocations and skip redundant blur passes when the background hasn't changed.
+#[derive(Default)]
+pub struct MixerBlurCache {
+    tmp: Vec<u32>,
+    blurred: Vec<u32>,
+    prev_bg_src: Vec<u32>,
+    prev_bg_w: i32,
+    prev_bg_h: i32,
+    prev_blur_h: i32,
+    prev_live_blur: bool,
+    prev_pill_h: i32,
+    bg_luma: f32,
+    locked_light_bg: Option<bool>,
+    valid: bool,
+    pill_buf: Vec<u32>,
+    knob_buf: Vec<u32>,
+}
+
+impl MixerBlurCache {
+    pub fn set_locked_light_bg(&mut self, locked: Option<bool>) {
+        self.locked_light_bg = locked;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_mixer_frame(
+    out_pixels: &mut [u32],
+    bg_src: &[u32],
+    bg_w: i32,
+    bg_h: i32,
+    expand_t: f32,
+    master_vol: f32,
+    master_muted: bool,
+    pulse: f32,
+    mouse_nx: f32,
+    mouse_ny: f32,
+    base_orbit: f32,
+    gaming_mode: bool,
+    disable_refraction: bool,
+    live_blur_mode: bool,
+    apps: &[AppAudioItem],
+    scroll_offset: usize,
+    active_row: Option<usize>,
+    scrollbar_hover: f32,
+) -> i32 {
+    let mut cache = MixerBlurCache::default();
+    render_mixer_frame_cached(
+        &mut cache,
+        out_pixels,
+        bg_src,
+        bg_w,
+        bg_h,
+        expand_t,
+        master_vol,
+        master_muted,
+        pulse,
+        mouse_nx,
+        mouse_ny,
+        base_orbit,
+        gaming_mode,
+        disable_refraction,
+        live_blur_mode,
+        apps,
+        scroll_offset,
+        active_row,
+        scrollbar_hover,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_mixer_frame_cached(
+    cache: &mut MixerBlurCache,
     out_pixels: &mut [u32],
     bg_src: &[u32],
     bg_w: i32,
@@ -159,52 +231,88 @@ pub fn render_mixer_frame(
 
     out_pixels.fill(0);
 
-    // Prepare blurred background & estimate luminance
+    // Prepare blurred background & estimate luminance (only re-blur when source changed).
     let bg_count = (bg_w * bg_h) as usize;
+    let blur_h = (BG_PAD + MIXER_OY + target_h + BG_PAD).min(bg_h);
     let mut bg_luma = 0.25f32;
-    let blurred = if !gaming_mode && bg_src.len() == bg_count {
-        let mut tmp = vec![0u32; bg_count];
-        let mut dst = vec![0u32; bg_count];
-        // Match core/mod.rs exact blur radii (3+2 live blur, 6+4 static blur)
-        let (r1, r2) = if live_blur_mode { (3, 2) } else { (6, 4) };
-        box_blur_h(bg_src, &mut tmp, bg_w, bg_h, r1);
-        box_blur_v(&tmp, &mut dst, bg_w, bg_h, r1);
-        box_blur_h(&dst, &mut tmp, bg_w, bg_h, r2);
-        box_blur_v(&tmp, &mut dst, bg_w, bg_h, r2);
-
-        let mut sum = 0.0f32;
-        let mut cnt = 0usize;
-        for yy in (BG_PAD..BG_PAD + pill_h).step_by(6) {
-            if yy >= bg_h {
-                break;
+    let has_blur = if !gaming_mode && bg_src.len() == bg_count {
+        let blur_count = (bg_w * blur_h) as usize;
+        let need_rebuild = !cache.valid
+            || cache.prev_bg_w != bg_w
+            || cache.prev_bg_h != bg_h
+            || cache.prev_blur_h != blur_h
+            || cache.prev_live_blur != live_blur_mode
+            || cache.prev_pill_h != pill_h
+            || cache.prev_bg_src.len() != blur_count
+            || cache.prev_bg_src.as_slice() != &bg_src[..blur_count];
+        if need_rebuild {
+            if cache.tmp.len() != blur_count {
+                cache.tmp.resize(blur_count, 0);
             }
-            for xx in (BG_PAD..BG_PAD + PILL_W).step_by(6) {
-                if xx >= bg_w {
+            if cache.blurred.len() != blur_count {
+                cache.blurred.resize(blur_count, 0);
+            }
+            if cache.prev_bg_src.len() != blur_count {
+                cache.prev_bg_src.resize(blur_count, 0);
+            }
+            cache.prev_bg_src.copy_from_slice(&bg_src[..blur_count]);
+            // Match core/mod.rs exact blur radii (3+2 live blur, 6+4 static blur)
+            let (r1, r2) = if live_blur_mode { (3, 2) } else { (6, 4) };
+            box_blur_h(&bg_src[..blur_count], &mut cache.tmp, bg_w, blur_h, r1);
+            box_blur_v(&cache.tmp, &mut cache.blurred, bg_w, blur_h, r1);
+            box_blur_h(&cache.blurred, &mut cache.tmp, bg_w, blur_h, r2);
+            box_blur_v(&cache.tmp, &mut cache.blurred, bg_w, blur_h, r2);
+
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for yy in (BG_PAD + MIXER_OY..BG_PAD + MIXER_OY + pill_h).step_by(6) {
+                if yy >= blur_h {
                     break;
                 }
-                let px = dst[(yy * bg_w + xx) as usize];
-                let r = ((px >> 16) & 0xFF) as f32;
-                let g = ((px >> 8) & 0xFF) as f32;
-                let b = (px & 0xFF) as f32;
-                sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-                cnt += 1;
+                for xx in (BG_PAD + MIXER_OX..BG_PAD + MIXER_OX + PILL_W).step_by(6) {
+                    if xx >= bg_w {
+                        break;
+                    }
+                    let px = cache.blurred[(yy * bg_w + xx) as usize];
+                    let r = ((px >> 16) & 0xFF) as f32;
+                    let g = ((px >> 8) & 0xFF) as f32;
+                    let b = (px & 0xFF) as f32;
+                    sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+                    cnt += 1;
+                }
             }
+            cache.bg_luma = if cnt > 0 { sum / cnt as f32 } else { 0.25 };
+            cache.prev_bg_w = bg_w;
+            cache.prev_bg_h = bg_h;
+            cache.prev_blur_h = blur_h;
+            cache.prev_live_blur = live_blur_mode;
+            cache.prev_pill_h = pill_h;
+            cache.valid = true;
         }
-        if cnt > 0 {
-            bg_luma = sum / cnt as f32;
-        }
-        Some(dst)
+        bg_luma = cache.bg_luma;
+        true
+    } else {
+        false
+    };
+    let blurred: Option<&[u32]> = if has_blur {
+        Some(cache.blurred.as_slice())
     } else {
         None
     };
 
-    let light_bg = bg_luma > 0.52;
-    let mut knob_scratch: Vec<u32> = Vec::new();
+    let light_bg = cache.locked_light_bg.unwrap_or(bg_luma > 0.52);
+    let knob_scratch = &mut cache.knob_buf;
     let knob_pitch = mouse_ny * 0.4;
     let knob_yaw = mouse_nx * 0.4;
     let pw = PILL_W * SS;
     let ph = pill_h * SS;
-    let mut pill = vec![0u32; (pw * ph) as usize];
+    let pill_len = (pw * ph) as usize;
+    if cache.pill_buf.len() != pill_len {
+        cache.pill_buf.resize(pill_len, 0);
+    } else {
+        cache.pill_buf.fill(0);
+    }
+    let pill = &mut cache.pill_buf[..pill_len];
     let inv_ss = 1.0 / SS as f32;
     let half_w = PILL_W as f32 * 0.5;
     let half_h = pill_h as f32 * 0.5;
@@ -272,8 +380,8 @@ pub fn render_mixer_frame(
                 } else {
                     0.06 + lens_curve * 0.56
                 };
-                let sx = (px - nx * bend) + BG_PAD as f32;
-                let sy = (py - ny * bend) + BG_PAD as f32;
+                let sx = (px - nx * bend) + (BG_PAD + MIXER_OX) as f32;
+                let sy = (py - ny * bend) + (BG_PAD + MIXER_OY) as f32;
                 let sample = |buf: &[u32], fx: f32, fy: f32| -> (f32, f32, f32) {
                     let ix = (fx.round() as i32).clamp(0, bg_w - 1);
                     let iy = (fy.round() as i32).clamp(0, bg_h - 1);
@@ -281,8 +389,12 @@ pub fn render_mixer_frame(
                     (((c >> 16) & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, (c & 0xFF) as f32)
                 };
                 let (br, bg_c, bb) = blurred
-                    .as_ref()
-                    .map(|buf| sample(buf, sx, sy))
+                    .map(|buf| {
+                        let iy = sy.round().clamp(0.0, (blur_h - 1) as f32) as i32;
+                        let ix = sx.round().clamp(0.0, (bg_w - 1) as f32) as i32;
+                        let c = buf[(iy * bg_w + ix) as usize];
+                        (((c >> 16) & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, (c & 0xFF) as f32)
+                    })
                     .unwrap_or((18.0, 22.0, 30.0));
                 let (mut tr, mut tg, mut tb) = if disp <= 0.01 || bg_src.len() != bg_count {
                     let (sr, sg, sb) = if bg_src.len() == bg_count {
@@ -421,7 +533,7 @@ pub fn render_mixer_frame(
     };
 
     draw_speaker_icon(
-        &mut pill,
+        pill,
         pw,
         ph,
         15.0,
@@ -432,7 +544,7 @@ pub fn render_mixer_frame(
         fg_color,
     );
     draw_rounded_rect_solid(
-        &mut pill,
+        pill,
         pw,
         ph,
         BAR_X as f32,
@@ -444,7 +556,7 @@ pub fn render_mixer_frame(
     );
     if m_fill_w > 0 {
         draw_spectrum_bar(
-            &mut pill,
+            pill,
             pw,
             ph,
             BAR_X as f32,
@@ -458,7 +570,7 @@ pub fn render_mixer_frame(
     }
     if !master_muted {
         render_liquid_glass_capsule_knob(
-            &mut pill,
+            pill,
             pw,
             ph,
             m_cap_cx,
@@ -471,7 +583,7 @@ pub fn render_mixer_frame(
             knob_yaw,
             light_bg && !gaming_mode,
             gaming_mode,
-            &mut knob_scratch,
+            knob_scratch,
         );
     }
     let m_label = if master_muted {
@@ -480,7 +592,7 @@ pub fn render_mixer_frame(
         format!("{}", (master_vol.clamp(0.0, 1.0) * 100.0).round() as i32)
     };
     draw_vector_text_right(
-        &mut pill,
+        pill,
         pw,
         ph,
         &m_label,
@@ -492,7 +604,7 @@ pub fn render_mixer_frame(
     // 3. Subtle divider + up to 4 visible app rows (clipped by pill_h during expand animation)
     if !apps.is_empty() && pill_h > MIXER_DIVIDER_Y + 4 {
         draw_rounded_rect_solid(
-            &mut pill,
+            pill,
             pw,
             ph,
             16.0,
@@ -519,7 +631,7 @@ pub fn render_mixer_frame(
         if let Some(ref icon) = app.icon_argb {
             let dim = if app.muted { 0.42 } else { 1.0 };
             draw_app_icon(
-                &mut pill,
+                pill,
                 pw,
                 ph,
                 14.0,
@@ -531,12 +643,12 @@ pub fn render_mixer_frame(
             );
             if app.muted {
                 // Crisp subtle mute dot/cross corner indicator
-                draw_rounded_rect_solid(&mut pill, pw, ph, 27.0, row_cy + 3.0, 8.0, 8.0, 4.0, 0xE8F53B45);
-                draw_rounded_rect_solid(&mut pill, pw, ph, 29.0, row_cy + 6.3, 4.0, 1.4, 0.7, 0xFFFFFFFF);
+                draw_rounded_rect_solid(pill, pw, ph, 27.0, row_cy + 3.0, 8.0, 8.0, 4.0, 0xE8F53B45);
+                draw_rounded_rect_solid(pill, pw, ph, 29.0, row_cy + 6.3, 4.0, 1.4, 0.7, 0xFFFFFFFF);
             }
         } else {
             draw_speaker_icon(
-                &mut pill,
+                pill,
                 pw,
                 ph,
                 15.0,
@@ -559,7 +671,7 @@ pub fn render_mixer_frame(
         };
 
         draw_rounded_rect_solid(
-            &mut pill,
+            pill,
             pw,
             ph,
             BAR_X as f32,
@@ -571,7 +683,7 @@ pub fn render_mixer_frame(
         );
         if fill_w > 0 {
             draw_spectrum_bar(
-                &mut pill,
+                pill,
                 pw,
                 ph,
                 BAR_X as f32,
@@ -585,7 +697,7 @@ pub fn render_mixer_frame(
         }
         if !app.muted {
             render_liquid_glass_capsule_knob(
-                &mut pill,
+                pill,
                 pw,
                 ph,
                 cap_cx,
@@ -598,7 +710,7 @@ pub fn render_mixer_frame(
                 knob_yaw,
                 light_bg && !gaming_mode,
                 gaming_mode,
-                &mut knob_scratch,
+                knob_scratch,
             );
         }
 
@@ -608,7 +720,7 @@ pub fn render_mixer_frame(
             format!("{}", (app.volume.clamp(0.0, 1.0) * 100.0).round() as i32)
         };
         draw_vector_text_right(
-            &mut pill,
+            pill,
             pw,
             ph,
             &label,
@@ -642,14 +754,14 @@ pub fn render_mixer_frame(
             let a = (0x8C as f32 + (0xD8 - 0x8C) as f32 * h_t).round() as u32;
             (a << 24) | 0xE6ECF8
         };
-        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, track_top, sb_w, track_h, sb_r, sb_track_col);
+        draw_rounded_rect_solid(pill, pw, ph, track_x, track_top, sb_w, track_h, sb_r, sb_track_col);
 
         let ratio = (MAX_VISIBLE_APPS as f32 / apps.len() as f32).clamp(0.20, 1.0);
         let thumb_h = (track_h * ratio).max(20.0);
         let travel = (track_h - thumb_h).max(0.0);
         let pos_frac = if max_scroll > 0 { scroll as f32 / max_scroll as f32 } else { 0.0 };
         let thumb_y = track_top + travel * pos_frac;
-        draw_rounded_rect_solid(&mut pill, pw, ph, track_x, thumb_y, sb_w, thumb_h, sb_r, sb_thumb_col);
+        draw_rounded_rect_solid(pill, pw, ph, track_x, thumb_y, sb_w, thumb_h, sb_r, sb_thumb_col);
     }
 
     // 5. Downsample 2x SS pill into out_pixels at (MIXER_OX, MIXER_OY)

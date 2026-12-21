@@ -61,8 +61,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{load_settings, save_settings};
 use crate::core::gesture::CircleGestureDetector;
 use crate::core::mixer_ui::{
-    hit_test_mixer, is_over_scrollbar, render_mixer_frame, scroll_index_for_mixer_y,
-    volume_for_mixer_x, AppAudioItem, MixerHit, MAX_VISIBLE_APPS, MIXER_MAX_CANVAS_H, MIXER_W,
+    hit_test_mixer, is_over_scrollbar, mixer_expanded_height_for_apps, render_mixer_frame_cached,
+    scroll_index_for_mixer_y, volume_for_mixer_x, AppAudioItem, MixerBlurCache, MixerHit,
+    MAX_VISIBLE_APPS, MIXER_MAX_CANVAS_H, MIXER_OX, MIXER_OY, MIXER_W,
 };
 use crate::core::{
     OsdEngine, BAR_H, BAR_W, BAR_X, BAR_Y, BG_H, BG_PAD, BG_W, CANVAS_H, CANVAS_W, PILL_H, PILL_W,
@@ -80,7 +81,8 @@ const TIMER_ANIM_ID: usize = 1;
 const TIMER_GESTURE_ID: usize = 2;
 const TIMER_HIDE_OSD_ID: usize = 3;
 const GESTURE_POLL_MS: u32 = 30;
-const HIDE_OSD_POLL_MS: u32 = 120;
+const HIDE_OSD_POLL_MS: u32 = 80;
+const HIDE_OSD_BURST_MS: u64 = 1200;
 const CMD_EXIT: usize = 1001;
 const CMD_TOGGLE_BLUR: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
@@ -100,8 +102,12 @@ unsafe fn is_game_or_fullscreen_active() -> bool {
     let mut cls_buf = [0u16; 64];
     let len = GetClassNameW(fg, &mut cls_buf) as usize;
     if len > 0 {
-        let cls = String::from_utf16_lossy(&cls_buf[..len]);
-        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        let cls = &cls_buf[..len];
+        let eq = |name: &str| {
+            cls.len() == name.len()
+                && cls.iter().zip(name.bytes()).all(|(&u, b)| u == b as u16)
+        };
+        if eq("Progman") || eq("WorkerW") || eq("Shell_TrayWnd") || eq("Shell_SecondaryTrayWnd") {
             return false;
         }
     }
@@ -581,6 +587,9 @@ struct Win32Host {
     mixer_last_pill_h: i32,
     mixer_last_refresh_ms: u64,
     mixer_last_tick_ms: u64,
+    mixer_last_bg_capture_ms: u64,
+    mixer_prev_bg_src: Vec<u32>,
+    mixer_blur_cache: MixerBlurCache,
     mixer_dirty: bool,
     mixer_capture_wait_ticks: u8,
     mixer_mouse_nx: f32,
@@ -589,9 +598,15 @@ struct Win32Host {
     mixer_target_ny: f32,
     mixer_anchor_mouse_pos: Option<(i32, i32)>,
     mixer_orbit_anchor_xy: Option<(i32, i32)>,
+    mixer_cursor_entered: bool,
+    mixer_leave_pending: bool,
+    pill_cursor_entered: bool,
+    pill_leave_pending: bool,
     outside_lbtn_was_down: bool,
     outside_rbtn_was_down: bool,
     last_auto_game_check_ms: u64,
+    cached_fullscreen_active: bool,
+    hide_osd_burst_until_ms: u64,
     osd_hider: WindowsOsdHider,
     mixer_bg_w: i32,
     mixer_bg_h: i32,
@@ -662,6 +677,9 @@ impl Win32Host {
             mixer_last_pill_h: PILL_H,
             mixer_last_refresh_ms: 0,
             mixer_last_tick_ms: 0,
+            mixer_last_bg_capture_ms: 0,
+            mixer_prev_bg_src: Vec::new(),
+            mixer_blur_cache: MixerBlurCache::default(),
             mixer_dirty: false,
             mixer_capture_wait_ticks: 0,
             mixer_mouse_nx: 0.0,
@@ -670,9 +688,15 @@ impl Win32Host {
             mixer_target_ny: 0.0,
             mixer_anchor_mouse_pos: None,
             mixer_orbit_anchor_xy: None,
+            mixer_cursor_entered: false,
+            mixer_leave_pending: false,
+            pill_cursor_entered: false,
+            pill_leave_pending: false,
             outside_lbtn_was_down: false,
             outside_rbtn_was_down: false,
             last_auto_game_check_ms: 0,
+            cached_fullscreen_active: false,
+            hide_osd_burst_until_ms: 0,
             osd_hider: WindowsOsdHider::new(),
             mixer_bg_w: MIXER_W + BG_PAD * 2,
             mixer_bg_h: MIXER_MAX_CANVAS_H + BG_PAD * 2,
@@ -836,23 +860,38 @@ impl Win32Host {
         self.mixer_pixels = vec![0u32; (MIXER_W * MIXER_MAX_CANVAS_H) as usize];
     }
 
-    unsafe fn capture_mixer_background(&mut self) {
+    unsafe fn capture_mixer_background(&mut self) -> bool {
         if self.engine.settings.gaming_mode || self.mixer_bg_dc.is_invalid() || self.mixer_bg_bits.is_null() {
-            return;
+            return false;
         }
+        let target_h = mixer_expanded_height_for_apps(self.mixer_apps.len());
+        let cap_h = (MIXER_OY + target_h + 18 + BG_PAD * 2).min(self.mixer_bg_h);
         let screen_dc = GetDC(HWND::default());
         let _ = BitBlt(
             self.mixer_bg_dc,
             0,
             0,
             self.mixer_bg_w,
-            self.mixer_bg_h,
+            cap_h,
             screen_dc,
             self.win_left - BG_PAD,
             self.win_top - BG_PAD,
             SRCCOPY,
         );
         ReleaseDC(HWND::default(), screen_dc);
+        self.mixer_last_bg_capture_ms = self.engine.elapsed_ms();
+
+        let cap_count = (self.mixer_bg_w * cap_h) as usize;
+        let slice = std::slice::from_raw_parts(self.mixer_bg_bits as *const u32, cap_count);
+        if self.mixer_prev_bg_src.len() != cap_count || self.mixer_prev_bg_src.as_slice() != slice {
+            if self.mixer_prev_bg_src.len() != cap_count {
+                self.mixer_prev_bg_src.resize(cap_count, 0);
+            }
+            self.mixer_prev_bg_src.copy_from_slice(slice);
+            true
+        } else {
+            false
+        }
     }
 
     unsafe fn present_mixer_frame(&mut self) {
@@ -872,7 +911,8 @@ impl Win32Host {
             &[]
         };
 
-        let pill_h = render_mixer_frame(
+        let pill_h = render_mixer_frame_cached(
+            &mut self.mixer_blur_cache,
             &mut self.mixer_pixels,
             bg_slice,
             self.mixer_bg_w,
@@ -972,6 +1012,11 @@ impl Win32Host {
             self.engine.fade_linear = 1.0;
             self.engine.hold_remaining_ms = 1500.0;
             self.mixer_anchor_mouse_pos = None;
+            self.mixer_cursor_entered = false;
+            self.mixer_leave_pending = false;
+            self.pill_cursor_entered = false;
+            self.pill_leave_pending = false;
+            self.mixer_blur_cache.set_locked_light_bg(Some(self.engine.bg_luma > 0.52));
             self.mixer_last_tick_ms = self.engine.elapsed_ms();
             self.mixer_mouse_nx = 0.0;
             self.mixer_mouse_ny = 0.0;
@@ -998,6 +1043,8 @@ impl Win32Host {
             self.mixer_sb_dragging = false;
             self.engine.hold_remaining_ms = 0.0;
             self.mixer_anchor_mouse_pos = None;
+            self.mixer_cursor_entered = false;
+            self.mixer_leave_pending = false;
             self.engine.fading_out = true;
             self.mixer_last_tick_ms = self.engine.elapsed_ms();
             self.mixer_dirty = true;
@@ -1141,6 +1188,8 @@ impl Win32Host {
         if need_show && !was_visible {
             self.spawned_by_gesture = false;
             self.gesture_released = false;
+            self.pill_cursor_entered = false;
+            self.pill_leave_pending = false;
             self.position_window();
             if !self.engine.settings.gaming_mode {
                 self.capture_background(true);
@@ -1166,6 +1215,8 @@ impl Win32Host {
         self.engine.hold_remaining_ms = 1500.0;
         self.spawned_by_gesture = true;
         self.gesture_released = false;
+        self.pill_cursor_entered = false;
+        self.pill_leave_pending = false;
         // Seed button states so a button held during the circle doesn't trigger immediate dismiss.
         self.outside_lbtn_was_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
         self.outside_rbtn_was_down = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
@@ -1217,6 +1268,68 @@ impl Win32Host {
             self.engine.fading_out = true;
             self.gesture_released = true;
             self.mixer_anchor_mouse_pos = None;
+        }
+    }
+
+    unsafe fn check_mixer_cursor_leave(&mut self) {
+        if !self.mixer_open
+            || self.mixer_drag_row.is_some()
+            || self.mixer_sb_dragging
+            || self.engine.fading_out
+            || self.mixer_capture_wait_ticks > 0
+        {
+            return;
+        }
+        let mut pt = POINT::default();
+        let mut rc = RECT::default();
+        if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.hwnd, &mut rc).is_err() {
+            return;
+        }
+        let px = (pt.x - rc.left) as f32 - MIXER_OX as f32;
+        let py = (pt.y - rc.top) as f32 - MIXER_OY as f32;
+        let target_h = mixer_expanded_height_for_apps(self.mixer_apps.len()) as f32;
+        let pad = 6.0;
+        let inside = px >= -pad && px <= PILL_W as f32 + pad && py >= -pad && py <= target_h + pad;
+        if inside {
+            self.mixer_cursor_entered = true;
+            if self.mixer_leave_pending {
+                self.mixer_leave_pending = false;
+                self.engine.hold_remaining_ms = 1000.0;
+            }
+        } else if self.mixer_cursor_entered && !self.mixer_leave_pending {
+            self.mixer_leave_pending = true;
+            self.engine.hold_remaining_ms = self.engine.hold_remaining_ms.min(250.0);
+            self.mixer_anchor_mouse_pos = None;
+        }
+    }
+
+    unsafe fn check_pill_cursor_leave(&mut self) {
+        if self.mixer_open
+            || self.mixer_expand_t > 0.01
+            || self.engine.is_dragging
+            || self.engine.fading_out
+            || !self.engine.visible
+        {
+            return;
+        }
+        let mut pt = POINT::default();
+        let mut rc = RECT::default();
+        if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.hwnd, &mut rc).is_err() {
+            return;
+        }
+        let px = (pt.x - rc.left) as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
+        let py = (pt.y - rc.top) as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
+        let pad = 6.0;
+        let inside = px >= -pad && px <= PILL_W as f32 + pad && py >= -pad && py <= PILL_H as f32 + pad;
+        if inside {
+            self.pill_cursor_entered = true;
+            if self.pill_leave_pending {
+                self.pill_leave_pending = false;
+                self.engine.hold_remaining_ms = 1000.0;
+            }
+        } else if self.pill_cursor_entered && !self.pill_leave_pending {
+            self.pill_leave_pending = true;
+            self.engine.hold_remaining_ms = self.engine.hold_remaining_ms.min(250.0);
         }
     }
 }
@@ -1336,7 +1449,7 @@ pub fn run_osd_app() {
                 .map(|h| h.engine.settings.hide_windows_osd)
                 .unwrap_or(false)
         });
-        sync_hide_osd_timer(hwnd, hide_win_osd);
+        sync_hide_osd_timer(hwnd, false);
         if hide_win_osd {
             HOST.with(|cell| {
                 if let Some(ref mut h) = *cell.borrow_mut() {
@@ -1376,6 +1489,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_AUDIO => {
             let mut need_show = false;
             let mut need_timer = false;
+            let mut need_hide_osd_burst = false;
             let mut timer_ms = 8u32;
             HOST.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -1392,6 +1506,8 @@ unsafe extern "system" fn wnd_proc(
                         let was_visible = host.engine.visible;
                         if host.engine.settings.auto_gaming_mode {
                             let active = is_game_or_fullscreen_active();
+                            host.cached_fullscreen_active = active;
+                            host.last_auto_game_check_ms = host.engine.elapsed_ms();
                             let changed = host.engine.set_auto_gaming_active(active);
                             if changed {
                                 host.apply_display_affinity();
@@ -1399,11 +1515,16 @@ unsafe extern "system" fn wnd_proc(
                         }
                         if host.engine.settings.hide_windows_osd {
                             host.osd_hider.hide_if_found();
+                            host.hide_osd_burst_until_ms =
+                                host.engine.elapsed_ms().saturating_add(HIDE_OSD_BURST_MS);
+                            need_hide_osd_burst = true;
                         }
                         let (s, t) = host.engine.on_external_volume(vol, muted);
                         if s && !was_visible {
                             host.spawned_by_gesture = false;
                             host.gesture_released = false;
+                            host.pill_cursor_entered = false;
+                            host.pill_leave_pending = false;
                             host.position_window();
                             if !host.engine.settings.gaming_mode {
                                 host.capture_background(true);
@@ -1426,6 +1547,9 @@ unsafe extern "system" fn wnd_proc(
             if need_timer {
                 let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
             }
+            if need_hide_osd_burst {
+                sync_hide_osd_timer(hwnd, true);
+            }
             LRESULT(0)
         }
         WM_APP_SETTINGS_CHANGED => {
@@ -1436,14 +1560,19 @@ unsafe extern "system" fn wnd_proc(
                         host.engine.apply_settings(new_settings);
                         if new_settings.auto_gaming_mode {
                             let active = is_game_or_fullscreen_active();
+                            host.cached_fullscreen_active = active;
                             host.engine.set_auto_gaming_active(active);
                             host.last_auto_game_check_ms = host.engine.elapsed_ms();
                         }
                         apply_start_with_windows(new_settings.start_with_windows);
-                        sync_hide_osd_timer(hwnd, new_settings.hide_windows_osd);
                         if new_settings.hide_windows_osd {
                             host.osd_hider.hide_if_found();
+                            host.hide_osd_burst_until_ms =
+                                host.engine.elapsed_ms().saturating_add(HIDE_OSD_BURST_MS);
+                            sync_hide_osd_timer(hwnd, true);
                         } else {
+                            host.hide_osd_burst_until_ms = 0;
+                            sync_hide_osd_timer(hwnd, false);
                             host.osd_hider.restore_all();
                         }
                         host.gesture.apply_config(
@@ -1499,14 +1628,22 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_DEVICE_CHANGED => {
             let mut need_show = false;
             let mut need_timer = false;
+            let mut need_hide_osd_burst = false;
             let mut timer_ms = 8u32;
             HOST.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
+                        host.mixer.clear_session_cache();
                         let res = host.audio.as_mut().and_then(|a| a.attach_default_endpoint());
                         if let Some((vol, muted)) = res {
                             host.engine.last_vol = vol;
                             host.engine.last_muted = muted;
+                            if host.engine.settings.hide_windows_osd {
+                                host.osd_hider.hide_if_found();
+                                host.hide_osd_burst_until_ms =
+                                    host.engine.elapsed_ms().saturating_add(HIDE_OSD_BURST_MS);
+                                need_hide_osd_burst = true;
+                            }
                             let (s, t) = host.trigger_show(vol, muted, 0);
                             need_show = s;
                             need_timer = t;
@@ -1522,6 +1659,9 @@ unsafe extern "system" fn wnd_proc(
             }
             if need_timer {
                 let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
+            }
+            if need_hide_osd_burst {
+                sync_hide_osd_timer(hwnd, true);
             }
             LRESULT(0)
         }
@@ -1563,6 +1703,17 @@ unsafe extern "system" fn wnd_proc(
                                 host.mixer_last_tick_ms = now_ms;
                                 let dt_s = dt_ms / 1000.0;
 
+                                // Keep live-blur backdrop continuously updated in the expanded mixer too.
+                                if host.engine.settings.live_blur_mode
+                                    && !host.engine.settings.gaming_mode
+                                    && !host.engine.fading_out
+                                    && now_ms.saturating_sub(host.mixer_last_bg_capture_ms) >= 16
+                                {
+                                    if host.capture_mixer_background() {
+                                        host.mixer_dirty = true;
+                                    }
+                                }
+
                                 // Smooth scrollbar hover/drag expansion (snappy, zero jump).
                                 let sb_diff = host.mixer_sb_hover_target - host.mixer_sb_hover;
                                 if sb_diff.abs() > 0.004 {
@@ -1579,7 +1730,7 @@ unsafe extern "system" fn wnd_proc(
                                 if diff.abs() > 0.008 {
                                     host.mixer_expand_t += diff * 0.24;
                                     host.mixer_dirty = true;
-                                } else {
+                                } else if host.mixer_expand_t != target {
                                     host.mixer_expand_t = target;
                                     host.mixer_dirty = true;
                                 }
@@ -1600,12 +1751,22 @@ unsafe extern "system" fn wnd_proc(
                                     && !host.engine.fading_out
                                     && now_ms.saturating_sub(host.mixer_last_refresh_ms) >= 1500
                                 {
-                                    host.mixer_apps = host.mixer.refresh_sessions();
+                                    let next_apps = host.mixer.refresh_sessions();
+                                    let changed = next_apps.len() != host.mixer_apps.len()
+                                        || next_apps.iter().zip(host.mixer_apps.iter()).any(|(a, b)| {
+                                            a.pid != b.pid
+                                                || a.muted != b.muted
+                                                || (a.volume * 100.0).round() as u32
+                                                    != (b.volume * 100.0).round() as u32
+                                        });
+                                    host.mixer_apps = next_apps;
                                     let max_scroll =
                                         host.mixer_apps.len().saturating_sub(MAX_VISIBLE_APPS);
                                     host.mixer_scroll = host.mixer_scroll.min(max_scroll);
                                     host.mixer_last_refresh_ms = now_ms;
-                                    host.mixer_dirty = true;
+                                    if changed {
+                                        host.mixer_dirty = true;
+                                    }
                                 }
 
                                 let prev_v = host.engine.display_vol;
@@ -1617,7 +1778,10 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
 
-                                // Auto-hide countdown: 1.5s idle (after open or action), 2.0s on mouse move without click.
+                                // Fade out immediately once the cursor leaves the expanded mixer box.
+                                host.check_mixer_cursor_leave();
+
+                                // Auto-hide countdown: 1.5s on open, 1.0s after action or mouse move without click.
                                 // Fades out the ENTIRE expanded card directly without needing a 2nd right-click.
                                 if host.mixer_drag_row.is_none() && !host.mixer_sb_dragging {
                                     if !host.engine.fading_out {
@@ -1634,8 +1798,12 @@ unsafe extern "system" fn wnd_proc(
                                             host.mixer_expand_t = 0.0;
                                             host.mixer_drag_row = None;
                                             host.mixer_sb_dragging = false;
+                                            host.mixer_cursor_entered = false;
+                                            host.mixer_leave_pending = false;
                                             host.mixer_sb_hover = 0.0;
                                             host.mixer_sb_hover_target = 0.0;
+                                            host.mixer_blur_cache.set_locked_light_bg(None);
+                                            host.mixer.clear_session_cache();
                                             host.engine.fading_out = false;
                                             host.engine.visible = false;
                                             host.engine.timer_running = false;
@@ -1656,10 +1824,13 @@ unsafe extern "system" fn wnd_proc(
                                 return;
                             }
 
+                            host.check_pill_cursor_leave();
                             let step = host.engine.step_animation(false);
                             if step.hide_window {
                                 host.spawned_by_gesture = false;
                                 host.gesture_released = false;
+                                host.pill_cursor_entered = false;
+                                host.pill_leave_pending = false;
                                 need_hide = true;
                             } else {
                                 if step.need_bg_capture {
@@ -1683,31 +1854,39 @@ unsafe extern "system" fn wnd_proc(
                 let mut enabled = true;
                 let mut allow_gaming = false;
                 let mut auto_gaming_check = false;
+                let mut fullscreen_cached = false;
+                let mut need_fullscreen_refresh = false;
                 HOST.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(ref mut host) = *guard {
-                            if host.engine.settings.auto_gaming_mode {
+                            enabled = host.engine.settings.gesture_enabled;
+                            allow_gaming = host.engine.settings.gesture_active_while_gaming;
+                            fullscreen_cached = host.cached_fullscreen_active;
+                            if host.engine.settings.auto_gaming_mode || (enabled && !allow_gaming) {
                                 let now_ms = host.engine.elapsed_ms();
                                 if now_ms.saturating_sub(host.last_auto_game_check_ms) >= 1000 {
                                     host.last_auto_game_check_ms = now_ms;
-                                    auto_gaming_check = true;
+                                    need_fullscreen_refresh = true;
+                                    auto_gaming_check = host.engine.settings.auto_gaming_mode;
                                 }
                             }
-                            enabled = host.engine.settings.gesture_enabled;
-                            allow_gaming = host.engine.settings.gesture_active_while_gaming;
-                            if !enabled || host.engine.is_dragging {
+                            let osd_active =
+                                host.engine.visible || host.mixer_open || host.mixer_expand_t > 0.01;
+                            if !enabled || host.engine.is_dragging || osd_active {
                                 host.gesture.reset();
                                 host.pending_spawn = false;
                             }
                         }
                     }
                 });
-                if auto_gaming_check {
+                if need_fullscreen_refresh {
                     let active = is_game_or_fullscreen_active();
+                    fullscreen_cached = active;
                     HOST.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
                             if let Some(ref mut host) = *guard {
-                                if host.engine.set_auto_gaming_active(active) {
+                                host.cached_fullscreen_active = active;
+                                if auto_gaming_check && host.engine.set_auto_gaming_active(active) {
                                     host.apply_display_affinity();
                                     if host.engine.visible {
                                         if !host.engine.settings.gaming_mode {
@@ -1723,7 +1902,7 @@ unsafe extern "system" fn wnd_proc(
                 if !enabled {
                     return LRESULT(0);
                 }
-                if !allow_gaming && is_game_or_fullscreen_active() {
+                if !allow_gaming && fullscreen_cached {
                     HOST.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
                             if let Some(ref mut host) = *guard {
@@ -1739,7 +1918,10 @@ unsafe extern "system" fn wnd_proc(
                     HOST.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() {
                             if let Some(ref mut host) = *guard {
-                                if host.engine.is_dragging {
+                                let osd_active = host.engine.visible
+                                    || host.mixer_open
+                                    || host.mixer_expand_t > 0.01;
+                                if host.engine.is_dragging || osd_active {
                                     host.gesture.reset();
                                     host.pending_spawn = false;
                                     return;
@@ -1835,15 +2017,24 @@ unsafe extern "system" fn wnd_proc(
                     let _ = SetTimer(hwnd, TIMER_ANIM_ID, timer_ms, None);
                 }
             } else if wparam.0 == TIMER_HIDE_OSD_ID {
+                let mut stop_timer = false;
                 HOST.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(ref mut host) = *guard {
                             if host.engine.settings.hide_windows_osd {
                                 host.osd_hider.hide_if_found();
+                                if host.engine.elapsed_ms() >= host.hide_osd_burst_until_ms {
+                                    stop_timer = true;
+                                }
+                            } else {
+                                stop_timer = true;
                             }
                         }
                     }
                 });
+                if stop_timer {
+                    sync_hide_osd_timer(hwnd, false);
+                }
             }
             LRESULT(0)
         }
@@ -1902,7 +2093,7 @@ unsafe extern "system" fn wnd_proc(
                                 host.mixer_sb_hover_target = 1.0;
                                 host.engine.fading_out = false;
                                 host.engine.fade_linear = 1.0;
-                                host.engine.hold_remaining_ms = 1500.0;
+                                host.engine.hold_remaining_ms = 1000.0;
                                 host.mixer_anchor_mouse_pos = Some((x, y));
                                 let next_scroll = scroll_index_for_mixer_y(y, host.mixer_apps.len());
                                 host.mixer_scroll = next_scroll;
@@ -1924,7 +2115,7 @@ unsafe extern "system" fn wnd_proc(
                                 MixerHit::RowIcon(0) => {
                                     host.engine.fading_out = false;
                                     host.engine.fade_linear = 1.0;
-                                    host.engine.hold_remaining_ms = 1500.0;
+                                    host.engine.hold_remaining_ms = 1000.0;
                                     host.mixer_anchor_mouse_pos = Some((x, y));
                                     if let Some(ref audio) = host.audio {
                                         audio.request_toggle_mute();
@@ -1935,7 +2126,7 @@ unsafe extern "system" fn wnd_proc(
                                 MixerHit::RowIcon(slot) => {
                                     host.engine.fading_out = false;
                                     host.engine.fade_linear = 1.0;
-                                    host.engine.hold_remaining_ms = 1500.0;
+                                    host.engine.hold_remaining_ms = 1000.0;
                                     host.mixer_anchor_mouse_pos = Some((x, y));
                                     let idx = host.mixer_scroll + (slot - 1);
                                     if let Some(app) = host.mixer_apps.get_mut(idx) {
@@ -1949,7 +2140,7 @@ unsafe extern "system" fn wnd_proc(
                                 MixerHit::RowBar(0) => {
                                     host.engine.fading_out = false;
                                     host.engine.fade_linear = 1.0;
-                                    host.engine.hold_remaining_ms = 1500.0;
+                                    host.engine.hold_remaining_ms = 1000.0;
                                     host.mixer_anchor_mouse_pos = Some((x, y));
                                     host.mixer_drag_row = Some(0);
                                     host.engine.is_dragging = true;
@@ -1969,7 +2160,7 @@ unsafe extern "system" fn wnd_proc(
                                     if let Some(app) = host.mixer_apps.get_mut(idx) {
                                         host.engine.fading_out = false;
                                         host.engine.fade_linear = 1.0;
-                                        host.engine.hold_remaining_ms = 1500.0;
+                                        host.engine.hold_remaining_ms = 1000.0;
                                         host.mixer_anchor_mouse_pos = Some((x, y));
                                         host.mixer_drag_row = Some(slot);
                                         host.engine.is_dragging = true;
@@ -2048,7 +2239,7 @@ unsafe extern "system" fn wnd_proc(
                                 host.mixer_sb_hover_target = 1.0;
                                 host.engine.fading_out = false;
                                 host.engine.fade_linear = 1.0;
-                                host.engine.hold_remaining_ms = 1500.0;
+                                host.engine.hold_remaining_ms = 1000.0;
                                 host.mixer_anchor_mouse_pos = Some((x, y));
                                 let next_scroll = scroll_index_for_mixer_y(y, host.mixer_apps.len());
                                 if next_scroll != host.mixer_scroll {
@@ -2059,7 +2250,7 @@ unsafe extern "system" fn wnd_proc(
                             } else if let Some(slot) = host.mixer_drag_row {
                                 host.engine.fading_out = false;
                                 host.engine.fade_linear = 1.0;
-                                host.engine.hold_remaining_ms = 1500.0;
+                                host.engine.hold_remaining_ms = 1000.0;
                                 host.mixer_anchor_mouse_pos = Some((x, y));
                                 if slot == 0 {
                                     let vol = volume_for_mixer_x(x, true);
@@ -2093,7 +2284,7 @@ unsafe extern "system" fn wnd_proc(
                                 } else {
                                     0.0
                                 };
-                                // Moving the mouse without clicking extends the auto-hide timer to 2.0s.
+                                // Moving the mouse without clicking resets the auto-hide timer to 1.0s.
                                 let moved_dist = match host.mixer_anchor_mouse_pos {
                                     Some((ax, ay)) => (x - ax).abs() + (y - ay).abs(),
                                     None => {
@@ -2103,7 +2294,7 @@ unsafe extern "system" fn wnd_proc(
                                 };
                                 if moved_dist > 4 {
                                     host.mixer_anchor_mouse_pos = Some((x, y));
-                                    host.engine.hold_remaining_ms = 2000.0;
+                                    host.engine.hold_remaining_ms = 1000.0;
                                 }
                             }
                             return;
@@ -2147,7 +2338,7 @@ unsafe extern "system" fn wnd_proc(
                             if was_mixer_drag || was_sb_drag {
                                 host.engine.fading_out = false;
                                 host.engine.fade_linear = 1.0;
-                                host.engine.hold_remaining_ms = 1500.0;
+                                host.engine.hold_remaining_ms = 1000.0;
                                 host.mixer_anchor_mouse_pos = Some((x, y));
                                 host.mixer_sb_hover_target = if is_over_scrollbar(
                                     x,
@@ -2206,7 +2397,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                             host.engine.fading_out = false;
                             host.engine.fade_linear = 1.0;
-                            host.engine.hold_remaining_ms = 1500.0;
+                            host.engine.hold_remaining_ms = 1000.0;
                             host.mixer_anchor_mouse_pos = None;
                             return;
                         }

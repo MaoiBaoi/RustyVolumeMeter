@@ -27,6 +27,7 @@ struct CachedProcInfo {
 
 pub struct WindowsMixer {
     proc_cache: HashMap<u32, CachedProcInfo>,
+    session_handles: HashMap<u32, Vec<ISimpleAudioVolume>>,
 }
 
 impl Default for WindowsMixer {
@@ -39,11 +40,17 @@ impl WindowsMixer {
     pub fn new() -> Self {
         Self {
             proc_cache: HashMap::new(),
+            session_handles: HashMap::new(),
         }
+    }
+
+    pub fn clear_session_cache(&mut self) {
+        self.session_handles.clear();
     }
 
     pub unsafe fn refresh_sessions(&mut self) -> Vec<AppAudioItem> {
         let mut active_map: HashMap<u32, (f32, bool, bool)> = HashMap::new(); // pid -> (vol, muted, is_active)
+        self.session_handles.clear();
         let my_pid = std::process::id();
 
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
@@ -92,6 +99,7 @@ impl WindowsMixer {
             let vol = simple.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0);
             let muted = simple.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             let is_active = state == AudioSessionStateActive;
+            self.session_handles.entry(pid).or_default().push(simple);
 
             match active_map.get(&pid) {
                 Some(&(_, _, prev_active)) if prev_active && !is_active => {}
@@ -176,6 +184,14 @@ impl WindowsMixer {
     }
 
     unsafe fn for_each_matching_session(&self, target_pid: u32, mut f: impl FnMut(&ISimpleAudioVolume)) {
+        if let Some(handles) = self.session_handles.get(&target_pid) {
+            if !handles.is_empty() {
+                for simple in handles {
+                    f(simple);
+                }
+                return;
+            }
+        }
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
