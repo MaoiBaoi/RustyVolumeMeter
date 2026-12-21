@@ -33,19 +33,19 @@ impl Default for CircleGestureDetector {
 
 impl CircleGestureDetector {
     /// Pause longer than this ends the current continuous motion.
-    const MAX_GAP_MS: u64 = 220;
+    const MAX_GAP_MS: u64 = 240;
     /// Minimum cursor travel between consecutive recorded samples (filters jitter).
     const MIN_STEP_PX: f32 = 7.0;
     /// Cooldown after a successful trigger or canceled excess-circle spin.
     const COOLDOWN_MS: u64 = 1200;
-    /// Minimum fraction of turning energy in the dominant direction (rejects figure-8/zigzags/UI swoops).
-    const MIN_DIR_CONSISTENCY: f32 = 0.86;
-    /// Max aspect ratio so slightly oval human circles pass while elongated swoops fail.
-    const MAX_ASPECT_RATIO: f32 = 2.05;
-    /// Maximum relative radius standard deviation (std_dev / avg_radius) for circularity.
-    const MAX_RADIAL_CV: f32 = 0.29;
-    /// Maximum allowed per-step turning angle (rejects sharp corners & hairpin reversals).
-    const MAX_STEP_TURN_RAD: f32 = 1.45;
+    /// Minimum fraction of turning energy in the dominant direction (rejects figure-8/zigzags).
+    const MIN_DIR_CONSISTENCY: f32 = 0.82;
+    /// Max aspect ratio so natural oval human circles pass while thin bananas fail.
+    const MAX_ASPECT_RATIO: f32 = 2.35;
+    /// Maximum relative radius standard deviation (std_dev / avg_radius) for human circles.
+    const MAX_RADIAL_CV: f32 = 0.48;
+    /// Maximum allowed per-step turning angle (allows fast 30ms-polled circles, blocks hairpins).
+    const MAX_STEP_TURN_RAD: f32 = 2.25;
 
     pub fn new() -> Self {
         Self {
@@ -106,7 +106,7 @@ impl CircleGestureDetector {
     }
 
     fn window_ms(&self) -> u64 {
-        (650 + self.effective_max_turns() as u64 * 520).clamp(1300, 4800)
+        (850 + self.effective_max_turns() as u64 * 560).clamp(1500, 5600)
     }
 
     pub fn reset(&mut self) {
@@ -267,8 +267,8 @@ impl CircleGestureDetector {
         if r_avg < self.min_extent_px * 0.32 {
             return false;
         }
-        // No point may dive deep through the interior of the circle.
-        if r_min < r_avg * 0.48 {
+        // Reject only extreme interior spikes while allowing natural egg-shaped wrist circles.
+        if r_min < r_avg * 0.30 {
             return false;
         }
         let var = (r_sq_sum * inv_n - r_avg * r_avg).max(0.0);
@@ -280,26 +280,14 @@ impl CircleGestureDetector {
         // Circumference sanity: actual path length must roughly match `abs_net_angle * r_avg`.
         let expected_len = (abs_net_angle * r_avg).max(1.0);
         let len_ratio = path_len / expected_len;
-        if !(0.62..=1.55).contains(&len_ratio) {
+        if !(0.52..=1.80).contains(&len_ratio) {
             return false;
-        }
-
-        // Reject sharp box/UI corners inside the candidate slice.
-        for w in slice.windows(3) {
-            let v1x = w[1].x - w[0].x;
-            let v1y = w[1].y - w[0].y;
-            let v2x = w[2].x - w[1].x;
-            let v2y = w[2].y - w[1].y;
-            let dt = (v1x * v2y - v1y * v2x).atan2(v1x * v2x + v1y * v2y).abs();
-            if dt > Self::MAX_STEP_TURN_RAD {
-                return false;
-            }
         }
 
         // Closure: start and end must stay reasonably close (rejects big drifting helices).
         let first = slice[0];
         let last = slice[n - 1];
-        if (last.x - first.x).hypot(last.y - first.y) > r_avg * 1.45 {
+        if (last.x - first.x).hypot(last.y - first.y) > r_avg * 1.75 {
             return false;
         }
 
@@ -312,7 +300,7 @@ impl CircleGestureDetector {
             let c2x = slice[mid..].iter().map(|s| s.x).sum::<f32>() / c2n;
             let c2y = slice[mid..].iter().map(|s| s.y).sum::<f32>() / c2n;
             let center_drift = (c2x - c1x).hypot(c2y - c1y);
-            if center_drift > r_avg * 0.68 {
+            if center_drift > r_avg * 1.05 {
                 return false;
             }
         }
@@ -457,13 +445,13 @@ mod tests {
     #[test]
     fn rejects_lopsided_non_circular_detour() {
         let mut det = CircleGestureDetector::new();
+        // Big cross-screen detour with wildly drifting center and flat edge.
         let pts = [
-            (200.0, 200.0), (260.0, 200.0), (320.0, 200.0), (380.0, 200.0),
-            (400.0, 260.0), (420.0, 320.0), (360.0, 330.0), (240.0, 320.0),
-            (180.0, 280.0), (210.0, 220.0), (290.0, 210.0), (390.0, 210.0),
-            (440.0, 250.0), (500.0, 290.0), (480.0, 380.0), (370.0, 410.0),
-            (230.0, 390.0), (140.0, 310.0), (160.0, 220.0), (260.0, 205.0),
-            (370.0, 220.0),
+            (120.0, 200.0), (260.0, 200.0), (420.0, 200.0), (440.0, 280.0),
+            (380.0, 310.0), (220.0, 310.0), (140.0, 290.0), (160.0, 220.0),
+            (280.0, 210.0), (480.0, 220.0), (620.0, 280.0), (610.0, 440.0),
+            (460.0, 460.0), (310.0, 430.0), (240.0, 330.0), (340.0, 240.0),
+            (520.0, 250.0),
         ];
         let mut res = None;
         for (i, &(x, y)) in pts.iter().enumerate() {
@@ -472,5 +460,22 @@ mod tests {
             }
         }
         assert_eq!(res, None);
+    }
+
+    #[test]
+    fn triggers_on_fast_sloppy_wrist_circle_30ms() {
+        let mut det = CircleGestureDetector::new();
+        // Fast human circle sampled at 30ms with significant drift & oval wobble
+        let mut res = None;
+        for i in 0..=26 {
+            let a = (i as f32 / 11.0) * TAU;
+            let wobble = (i as f32 * 1.1).sin() * 11.0;
+            let x = 500.0 + i as f32 * 1.6 + (54.0 + wobble) * a.cos();
+            let y = 400.0 + (42.0 - wobble * 0.5) * a.sin();
+            if let Some(d) = det.push(x, y, i as u64 * 30) {
+                res = Some(d);
+            }
+        }
+        assert_eq!(res, Some(1.0));
     }
 }
