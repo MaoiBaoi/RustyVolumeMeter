@@ -13,9 +13,10 @@ pub fn run_settings_app() {
         .args([
             "-e",
             &format!(
-                "choose from list {{\"Toggle Edge Refraction (currently {})\", \"Toggle Gaming Mode (currently {})\", \"Toggle Live Blur (currently {})\", \"Toggle Start at Login (currently {})\", \"Test OSD\", \"Reset Defaults\"}} with title \"RustyVolumeMeter Settings\" with prompt \"Choose an action:\"",
+                "choose from list {{\"Toggle Edge Refraction (currently {})\", \"Toggle Gaming Mode (currently {})\", \"Toggle Auto Gaming Mode (currently {})\", \"Toggle Live Blur (currently {})\", \"Toggle Start at Login (currently {})\", \"Test OSD\", \"Reset Defaults\"}} with title \"RustyVolumeMeter Settings\" with prompt \"Choose an action:\"",
                 !settings.disable_refraction,
                 settings.gaming_mode,
+                settings.auto_gaming_mode,
                 settings.live_blur_mode,
                 settings.start_with_windows
             ),
@@ -30,6 +31,10 @@ pub fn run_settings_app() {
                 notify_osd_settings_changed();
             } else if choice.contains("Toggle Gaming Mode") {
                 settings.gaming_mode = !settings.gaming_mode;
+                save_settings(&settings);
+                notify_osd_settings_changed();
+            } else if choice.contains("Toggle Auto Gaming Mode") {
+                settings.auto_gaming_mode = !settings.auto_gaming_mode;
                 save_settings(&settings);
                 notify_osd_settings_changed();
             } else if choice.contains("Toggle Live Blur") {
@@ -58,11 +63,12 @@ pub fn run_settings_app() {
         println!("\n=== RustyVolumeMeter Settings (macOS) ===");
         println!("1) Remove edge refraction effect: {}", settings.disable_refraction);
         println!("2) Ultra Lightweight / Gaming Mode: {}", settings.gaming_mode);
-        println!("3) Live-Blur backdrop: {}", settings.live_blur_mode);
-        println!("4) Start at login (LaunchAgent): {}", settings.start_with_windows);
-        println!("5) Test OSD");
-        println!("6) Reset Defaults");
-        println!("Note: Hiding macOS OSDUIHelper, circle gesture, and per-app mixer are not yet implemented on macOS.");
+        println!("3) Auto Gaming Mode (fullscreen detect, WIP on macOS): {}", settings.auto_gaming_mode);
+        println!("4) Live-Blur backdrop: {}", settings.live_blur_mode);
+        println!("5) Start at login (LaunchAgent): {}", settings.start_with_windows);
+        println!("6) Test OSD");
+        println!("7) Reset Defaults");
+        println!("Note: Hiding macOS OSDUIHelper, circle gesture, per-app mixer, and auto fullscreen detect are not yet implemented on macOS.");
         println!("q) Quit");
         print!("Select: ");
         let _ = io::stdout().flush();
@@ -74,13 +80,14 @@ pub fn run_settings_app() {
         match line.trim() {
             "1" => settings.disable_refraction = !settings.disable_refraction,
             "2" => settings.gaming_mode = !settings.gaming_mode,
-            "3" => settings.live_blur_mode = !settings.live_blur_mode,
-            "4" => settings.start_with_windows = !settings.start_with_windows,
-            "5" => {
+            "3" => settings.auto_gaming_mode = !settings.auto_gaming_mode,
+            "4" => settings.live_blur_mode = !settings.live_blur_mode,
+            "5" => settings.start_with_windows = !settings.start_with_windows,
+            "6" => {
                 trigger_osd_test();
                 continue;
             }
-            "6" => settings = AppSettings::default(),
+            "7" => settings = AppSettings::default(),
             "q" | "Q" | "" => break,
             _ => continue,
         }

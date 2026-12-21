@@ -33,6 +33,7 @@ pub struct AppSettings {
     pub use_gpu: bool,
     pub disable_refraction: bool,
     pub gaming_mode: bool,
+    pub auto_gaming_mode: bool,
     pub live_blur_mode: bool,
     pub start_with_windows: bool,
     pub hide_windows_osd: bool,
@@ -53,6 +54,7 @@ impl Default for AppSettings {
             use_gpu: false,
             disable_refraction: false,
             gaming_mode: false,
+            auto_gaming_mode: false,
             live_blur_mode: true,
             start_with_windows: true,
             hide_windows_osd: true,
@@ -153,6 +155,9 @@ pub fn load_settings() -> AppSettings {
                     settings.disable_refraction = parse_bool(v, settings.disable_refraction)
                 }
                 "gaming_mode" => settings.gaming_mode = parse_bool(v, settings.gaming_mode),
+                "auto_gaming_mode" => {
+                    settings.auto_gaming_mode = parse_bool(v, settings.auto_gaming_mode)
+                }
                 "live_blur_mode" => settings.live_blur_mode = parse_bool(v, settings.live_blur_mode),
                 "start_with_windows" => {
                     settings.start_with_windows = parse_bool(v, settings.start_with_windows)
@@ -213,6 +218,7 @@ pub fn save_settings(s: &AppSettings) {
          use_gpu = {}\n\
          disable_refraction = {}\n\
          gaming_mode = {}\n\
+         auto_gaming_mode = {}\n\
          live_blur_mode = {}\n\
          start_with_windows = {}\n\
          hide_windows_osd = {}\n\
@@ -228,6 +234,7 @@ pub fn save_settings(s: &AppSettings) {
         s.use_gpu,
         s.disable_refraction,
         s.gaming_mode,
+        s.auto_gaming_mode,
         s.live_blur_mode,
         s.start_with_windows,
         s.hide_windows_osd,

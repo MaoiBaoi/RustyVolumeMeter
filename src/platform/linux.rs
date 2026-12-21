@@ -783,6 +783,36 @@ pub(crate) fn apply_hide_kde_osd(hide: bool) {
     }
 }
 
+/// Detects whether the active X11 window is fullscreen (for Auto Gaming Mode).
+/// Safely returns `false` on Wayland or if `xprop` is unavailable.
+fn is_fullscreen_window_active() -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return false;
+    }
+    let Ok(out) = Command::new("xprop")
+        .args(["-root", "_NET_ACTIVE_WINDOW"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(win_id) = text.split_whitespace().last() else {
+        return false;
+    };
+    if !win_id.starts_with("0x") || win_id == "0x0" {
+        return false;
+    }
+    let Ok(state_out) = Command::new("xprop")
+        .args(["-id", win_id, "_NET_WM_STATE"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&state_out.stdout).contains("_NET_WM_STATE_FULLSCREEN")
+}
+
 pub fn run_osd_app() {
     let mut settings = load_settings();
     apply_start_at_login(settings.start_with_windows);
@@ -801,8 +831,26 @@ pub fn run_osd_app() {
     let mut overlay = unsafe { X11Overlay::new() };
     let mut last_cfg_stamp = config_modified_stamp();
     let mut last_test_stamp = test_trigger_stamp();
+    let mut last_auto_game_check_ms = 0u64;
 
     loop {
+        if engine.settings.auto_gaming_mode {
+            let now_ms = engine.elapsed_ms();
+            if now_ms.saturating_sub(last_auto_game_check_ms) >= 1500 {
+                last_auto_game_check_ms = now_ms;
+                let active = is_fullscreen_window_active();
+                if engine.set_auto_gaming_active(active) && engine.visible {
+                    if let Some(ref mut ov) = overlay {
+                        unsafe {
+                            if !engine.settings.gaming_mode {
+                                ov.capture_backdrop(&mut engine, true);
+                            }
+                            ov.present(&mut engine);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(ref mut ov) = overlay {
             unsafe { ov.pump_events(&mut engine, &audio); }
         }

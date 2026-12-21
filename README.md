@@ -56,6 +56,7 @@ All changes apply live without restarting:
   - **CPU (Default)** vs. **GPU Compute** (Direct3D 11 HLSL on Windows, shared `wgpu`/WGSL shader spec included)
   - **Remove Edge Refraction Effect** (cleaner minimal frost while keeping slider button color)
   - **Ultra Lightweight / Gaming Mode** (disables blur, screen capture, caustics & 3D tilt for minimum frame overhead)
+  - **Auto Gaming Mode (detect fullscreen)** (default: off; automatically enables Ultra Lightweight / Gaming Mode while a fullscreen game is active on Windows or Linux X11 and returns to full LiquidGlass afterwards without changing your saved preset)
 - **Clean Cross-Platform Split**: Pure-Rust `core` engine decoupled from OS audio & overlay backends (`Windows`, `macOS`, `Linux`).
 
 ---

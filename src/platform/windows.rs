@@ -591,6 +591,7 @@ struct Win32Host {
     mixer_orbit_anchor_xy: Option<(i32, i32)>,
     outside_lbtn_was_down: bool,
     outside_rbtn_was_down: bool,
+    last_auto_game_check_ms: u64,
     osd_hider: WindowsOsdHider,
     mixer_bg_w: i32,
     mixer_bg_h: i32,
@@ -671,6 +672,7 @@ impl Win32Host {
             mixer_orbit_anchor_xy: None,
             outside_lbtn_was_down: false,
             outside_rbtn_was_down: false,
+            last_auto_game_check_ms: 0,
             osd_hider: WindowsOsdHider::new(),
             mixer_bg_w: MIXER_W + BG_PAD * 2,
             mixer_bg_h: MIXER_MAX_CANVAS_H + BG_PAD * 2,
@@ -1388,6 +1390,13 @@ unsafe extern "system" fn wnd_proc(
                             return;
                         };
                         let was_visible = host.engine.visible;
+                        if host.engine.settings.auto_gaming_mode {
+                            let active = is_game_or_fullscreen_active();
+                            let changed = host.engine.set_auto_gaming_active(active);
+                            if changed {
+                                host.apply_display_affinity();
+                            }
+                        }
                         if host.engine.settings.hide_windows_osd {
                             host.osd_hider.hide_if_found();
                         }
@@ -1425,6 +1434,11 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(ref mut host) = *guard {
                         host.engine.apply_settings(new_settings);
+                        if new_settings.auto_gaming_mode {
+                            let active = is_game_or_fullscreen_active();
+                            host.engine.set_auto_gaming_active(active);
+                            host.last_auto_game_check_ms = host.engine.elapsed_ms();
+                        }
                         apply_start_with_windows(new_settings.start_with_windows);
                         sync_hide_osd_timer(hwnd, new_settings.hide_windows_osd);
                         if new_settings.hide_windows_osd {
@@ -1668,9 +1682,17 @@ unsafe extern "system" fn wnd_proc(
                 let mut timer_ms = 8u32;
                 let mut enabled = true;
                 let mut allow_gaming = false;
+                let mut auto_gaming_check = false;
                 HOST.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(ref mut host) = *guard {
+                            if host.engine.settings.auto_gaming_mode {
+                                let now_ms = host.engine.elapsed_ms();
+                                if now_ms.saturating_sub(host.last_auto_game_check_ms) >= 1000 {
+                                    host.last_auto_game_check_ms = now_ms;
+                                    auto_gaming_check = true;
+                                }
+                            }
                             enabled = host.engine.settings.gesture_enabled;
                             allow_gaming = host.engine.settings.gesture_active_while_gaming;
                             if !enabled || host.engine.is_dragging {
@@ -1680,6 +1702,24 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 });
+                if auto_gaming_check {
+                    let active = is_game_or_fullscreen_active();
+                    HOST.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(ref mut host) = *guard {
+                                if host.engine.set_auto_gaming_active(active) {
+                                    host.apply_display_affinity();
+                                    if host.engine.visible {
+                                        if !host.engine.settings.gaming_mode {
+                                            host.capture_background(true);
+                                        }
+                                        host.present_frame();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
                 if !enabled {
                     return LRESULT(0);
                 }

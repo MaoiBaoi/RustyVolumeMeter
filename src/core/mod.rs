@@ -106,6 +106,10 @@ pub struct OsdEngine {
     pub last_bg_capture_ms: u64,
     pub bg_luma: f32,
     pub settings: AppSettings,
+    /// User's saved manual gaming mode choice (never overwritten by auto-detection).
+    pub manual_gaming_mode: bool,
+    /// Whether an active fullscreen game is currently triggering automatic Gaming Mode.
+    pub auto_gaming_active: bool,
     pub gpu_renderer: Option<Box<dyn GpuGlassBackend>>,
     pub gaming_base_pill: Vec<u32>,
 
@@ -162,6 +166,8 @@ impl OsdEngine {
             last_bg_capture_ms: 0,
             bg_luma: 0.25,
             settings,
+            manual_gaming_mode: settings.gaming_mode,
+            auto_gaming_active: false,
             gpu_renderer: None,
             gaming_base_pill: vec![0; pill_count],
             lut_r: vec![0.0; pill_count],
@@ -202,7 +208,13 @@ impl OsdEngine {
     }
 
     pub fn apply_settings(&mut self, new_settings: AppSettings) {
+        self.manual_gaming_mode = new_settings.gaming_mode;
         self.settings = new_settings;
+        if !self.settings.auto_gaming_mode {
+            self.auto_gaming_active = false;
+        }
+        self.settings.gaming_mode =
+            self.manual_gaming_mode || (self.settings.auto_gaming_mode && self.auto_gaming_active);
         self.ensure_gpu_state();
         self.geom_valid = false;
         self.lut_valid = false;
@@ -219,6 +231,35 @@ impl OsdEngine {
             self.init_pill_geometry();
             self.lut_valid = true;
         }
+    }
+
+    /// Updates the runtime-only auto gaming state without modifying the user's saved config.
+    /// Returns `true` if the effective rendering mode switched between LiquidGlass and Gaming Mode.
+    pub fn set_auto_gaming_active(&mut self, active: bool) -> bool {
+        self.auto_gaming_active = active;
+        let effective =
+            self.manual_gaming_mode || (self.settings.auto_gaming_mode && self.auto_gaming_active);
+        if effective == self.settings.gaming_mode {
+            return false;
+        }
+        self.settings.gaming_mode = effective;
+        self.ensure_gpu_state();
+        self.geom_valid = false;
+        self.lut_valid = false;
+        self.frame_dirty = true;
+        self.prev_bg_src.fill(0);
+        if effective {
+            self.bg_luma = 0.20;
+            self.pitch_deg = 0.0;
+            self.yaw_deg = 0.0;
+            self.target_pitch_deg = 0.0;
+            self.target_yaw_deg = 0.0;
+            self.orbit_velocity = 0.0;
+            self.pulse = 0.0;
+            self.init_pill_geometry();
+            self.lut_valid = true;
+        }
+        true
     }
 
     pub fn update_background_if_changed(&mut self, src: &[u32], force_rebuild: bool) {
@@ -1677,5 +1718,33 @@ pub(crate) fn render_liquid_glass_capsule_knob(
                 buf[idx] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_gaming_mode_toggles_and_restores_without_losing_manual_setting() {
+        let mut s = AppSettings::default();
+        assert!(!s.auto_gaming_mode);
+        assert!(!s.gaming_mode);
+
+        let mut engine = OsdEngine::new(s);
+        // When auto_gaming_mode is off, fullscreen detection changes nothing.
+        assert!(!engine.set_auto_gaming_active(true));
+        assert!(!engine.settings.gaming_mode);
+
+        // Turn on auto_gaming_mode while fullscreen is active -> switches on Gaming Mode.
+        s.auto_gaming_mode = true;
+        engine.apply_settings(s);
+        assert!(engine.settings.gaming_mode);
+        assert!(!engine.manual_gaming_mode);
+
+        // Game exits -> restores LiquidGlass automatically.
+        assert!(engine.set_auto_gaming_active(false));
+        assert!(!engine.settings.gaming_mode);
+        assert!(!engine.manual_gaming_mode);
     }
 }
