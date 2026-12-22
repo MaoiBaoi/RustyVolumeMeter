@@ -1,9 +1,28 @@
 use std::io::{self, Write};
 use std::process::Command;
 
-use crate::config::{load_settings, save_settings, AppSettings};
+use crate::config::{load_settings, log_file_path, save_settings, AppSettings, GestureDirection};
 use super::linux::{apply_hide_kde_osd, apply_start_at_login};
 use super::{notify_osd_settings_changed, trigger_osd_test};
+
+fn cycle_direction(dir: GestureDirection) -> GestureDirection {
+    match dir {
+        GestureDirection::RightOnly => GestureDirection::LeftOnly,
+        GestureDirection::LeftOnly => GestureDirection::Both,
+        GestureDirection::Both => GestureDirection::RightOnly,
+    }
+}
+
+fn cycle_scale(pct: u32) -> u32 {
+    match pct {
+        0..=87 => 100,
+        88..=112 => 125,
+        113..=137 => 150,
+        138..=162 => 175,
+        163..=187 => 200,
+        _ => 75,
+    }
+}
 
 pub fn run_settings_app() {
     let mut settings = load_settings();
@@ -36,6 +55,12 @@ pub fn run_settings_app() {
             if settings.hide_windows_osd { "TRUE" } else { "FALSE" },
             "hide-kde-osd",
             "Hide KDE Plasma volume OSD (KDE only)",
+            if settings.gesture_enabled { "TRUE" } else { "FALSE" },
+            "gesture-enabled",
+            "Enable circle mouse gesture (X11)",
+            if settings.debug_logging { "TRUE" } else { "FALSE" },
+            "debug-log",
+            "Enable debug logging (debug.log)",
         ])
         .output()
     {
@@ -47,6 +72,8 @@ pub fn run_settings_app() {
             settings.live_blur_mode = selected.contains("live-blur");
             settings.start_with_windows = selected.contains("autostart");
             settings.hide_windows_osd = selected.contains("hide-kde-osd");
+            settings.gesture_enabled = selected.contains("gesture-enabled");
+            settings.debug_logging = selected.contains("debug-log");
             save_settings(&settings);
             apply_start_at_login(settings.start_with_windows);
             apply_hide_kde_osd(settings.hide_windows_osd);
@@ -65,9 +92,14 @@ pub fn run_settings_app() {
         println!("4) Live-Blur backdrop (X11): {}", settings.live_blur_mode);
         println!("5) Start at login (XDG autostart): {}", settings.start_with_windows);
         println!("6) Hide KDE Plasma volume OSD (KDE only): {}", settings.hide_windows_osd);
-        println!("7) Test OSD");
-        println!("8) Reset Defaults");
-        println!("Note: GNOME uses extensions for OSD hiding; Sway/Hyprland/i3 have no built-in OSD.");
+        println!("7) Debug logging ({}): {}", log_file_path().display(), settings.debug_logging);
+        println!("8) Enable circle mouse gesture (X11): {}", settings.gesture_enabled);
+        println!("9) Cycle gesture direction: {}", settings.gesture_direction.as_str());
+        println!("s) Cycle OSD scale (75-200%): {}%", settings.osd_scale_pct);
+        println!("p) Reset OSD position & size (bottom-center, 100%)");
+        println!("t) Test OSD");
+        println!("r) Reset Defaults");
+        println!("Note: Set exact osd_pos_x / osd_pos_y / osd_scale_pct in config.toml. Wayland blocks global gesture polling.");
         println!("q) Quit");
         print!("Select: ");
         let _ = io::stdout().flush();
@@ -83,11 +115,20 @@ pub fn run_settings_app() {
             "4" => settings.live_blur_mode = !settings.live_blur_mode,
             "5" => settings.start_with_windows = !settings.start_with_windows,
             "6" => settings.hide_windows_osd = !settings.hide_windows_osd,
-            "7" => {
+            "7" => settings.debug_logging = !settings.debug_logging,
+            "8" => settings.gesture_enabled = !settings.gesture_enabled,
+            "9" => settings.gesture_direction = cycle_direction(settings.gesture_direction),
+            "s" | "S" => settings.osd_scale_pct = cycle_scale(settings.osd_scale_pct),
+            "p" | "P" => {
+                settings.osd_pos_x = None;
+                settings.osd_pos_y = None;
+                settings.osd_scale_pct = 100;
+            }
+            "t" | "T" => {
                 trigger_osd_test();
                 continue;
             }
-            "8" => settings = AppSettings::default(),
+            "r" | "R" => settings = AppSettings::default(),
             "q" | "Q" | "" => break,
             _ => continue,
         }

@@ -4,9 +4,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::config::{
-    config_modified_stamp, load_settings, test_trigger_stamp,
+    config_modified_stamp, install_panic_hook, load_settings, log_line, set_debug_logging_enabled,
+    test_trigger_stamp, AppSettings,
 };
-use crate::core::{OsdEngine, BAR_W, BAR_X, BG_H, BG_PAD, BG_W, CANVAS_H, CANVAS_W, PILL_H, PILL_W};
+use crate::core::gesture::CircleGestureDetector;
+use crate::core::{
+    blit_2x_region_premul_alpha, OsdEngine, BAR_W, BAR_X, BG_H, BG_PAD, BG_W, CANVAS_H, CANVAS_W,
+    PILL_H, PILL_W, SS,
+};
 
 // Apple CoreAudio / CoreGraphics / AppKit C-FFI bindings (zero external crate deps)
 type AudioObjectID = u32;
@@ -447,14 +452,31 @@ struct MacWindowHost {
     ns_window: *mut c_void,
     ns_layer: *mut c_void,
     window_id: u32,
+    screen_w: f64,
+    screen_h: f64,
     win_left: f64,
     win_top_cg: f64,
+    cur_w: i32,
+    cur_h: i32,
+    scale_pct: u32,
+    status_bar: *mut c_void,
+    status_item: *mut c_void,
+    app_icon: *mut c_void,
+    tray_added: bool,
     premult_pixels: Vec<u32>,
     bg_capture_buf: Vec<u32>,
 }
 
+fn scaled_canvas_size(scale_pct: u32) -> (i32, i32) {
+    let s = (scale_pct.clamp(70, 200) as f32) / 100.0;
+    (
+        (CANVAS_W as f32 * s).round().max(64.0) as i32,
+        (CANVAS_H as f32 * s).round().max(32.0) as i32,
+    )
+}
+
 impl MacWindowHost {
-    unsafe fn new() -> Self {
+    unsafe fn new(settings: &AppSettings) -> Self {
         let send_void_0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const c_void);
         let send_set_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
@@ -471,9 +493,17 @@ impl MacWindowHost {
         let bounds = CGDisplayBounds(CGMainDisplayID());
         let screen_w = bounds.size.width;
         let screen_h = bounds.size.height;
-        let win_left = (screen_w - CANVAS_W as f64) * 0.5;
-        let win_bottom_cocoa = 48.0;
-        let win_top_cg = screen_h - win_bottom_cocoa - CANVAS_H as f64;
+        let scale_pct = settings.osd_scale_pct.clamp(70, 200);
+        let (cur_w, cur_h) = scaled_canvas_size(scale_pct);
+        let win_left = settings
+            .osd_pos_x
+            .map(|x| (x as f64).clamp(0.0, (screen_w - cur_w as f64).max(0.0)))
+            .unwrap_or((screen_w - cur_w as f64) * 0.5);
+        let win_top_cg = settings
+            .osd_pos_y
+            .map(|y| (y as f64).clamp(0.0, (screen_h - cur_h as f64).max(0.0)))
+            .unwrap_or((screen_h - 48.0 - cur_h as f64).max(0.0));
+        let win_bottom_cocoa = (screen_h - win_top_cg - cur_h as f64).max(0.0);
 
         let rect = CGRect {
             origin: CGPoint {
@@ -481,8 +511,8 @@ impl MacWindowHost {
                 y: win_bottom_cocoa,
             },
             size: CGSize {
-                width: CANVAS_W as f64,
-                height: CANVAS_H as f64,
+                width: cur_w as f64,
+                height: cur_h as f64,
             },
         };
 
@@ -533,34 +563,124 @@ impl MacWindowHost {
             send_set_ptr(app, sel("setApplicationIconImage:"), app_icon);
         }
 
-        let bar = send_void_0(cls("NSStatusBar"), sel("systemStatusBar"));
-        let item_fn: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        let status_item = item_fn(bar, sel("statusItemWithLength:"), -1.0);
-        let button = send_void_0(status_item, sel("button"));
-        if !button.is_null() {
-            if !app_icon.is_null() {
-                let set_size: unsafe extern "C" fn(*mut c_void, *mut c_void, CGSize) =
-                    std::mem::transmute(objc_msgSend as *const c_void);
-                let tray_img = send_void_0(app_icon, sel("copy"));
-                if !tray_img.is_null() {
-                    set_size(tray_img, sel("setSize:"), CGSize { width: 18.0, height: 18.0 });
-                    send_set_ptr(button, sel("setImage:"), tray_img);
-                }
-            } else {
-                send_set_ptr(button, sel("setTitle:"), ns_string("Vol"));
-            }
-        }
-
-        Self {
+        let status_bar = send_void_0(cls("NSStatusBar"), sel("systemStatusBar"));
+        let mut host = Self {
             ns_window,
             ns_layer,
             window_id,
+            screen_w,
+            screen_h,
             win_left,
             win_top_cg,
-            premult_pixels: vec![0; (CANVAS_W * CANVAS_H) as usize],
+            cur_w,
+            cur_h,
+            scale_pct,
+            status_bar,
+            status_item: std::ptr::null_mut(),
+            app_icon,
+            tray_added: false,
+            premult_pixels: vec![0; (cur_w * cur_h) as usize],
             bg_capture_buf: vec![0xFF181C24; (BG_W * BG_H) as usize],
+        };
+        host.sync_tray_icon(settings.hide_tray_icon);
+        host
+    }
+
+    unsafe fn sync_tray_icon(&mut self, hide: bool) {
+        if self.status_bar.is_null() {
+            return;
         }
+        if hide && self.tray_added {
+            let remove_item: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            remove_item(self.status_bar, sel("removeStatusItem:"), self.status_item);
+            self.status_item = std::ptr::null_mut();
+            self.tray_added = false;
+            log_line("Tray", "Removed NSStatusBar item (hide_tray_icon=true)");
+        } else if !hide && !self.tray_added {
+            let send_void_0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let send_set_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let item_fn: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let status_item = item_fn(self.status_bar, sel("statusItemWithLength:"), -1.0);
+            let button = send_void_0(status_item, sel("button"));
+            if !button.is_null() {
+                if !self.app_icon.is_null() {
+                    let set_size: unsafe extern "C" fn(*mut c_void, *mut c_void, CGSize) =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    let tray_img = send_void_0(self.app_icon, sel("copy"));
+                    if !tray_img.is_null() {
+                        set_size(tray_img, sel("setSize:"), CGSize { width: 18.0, height: 18.0 });
+                        send_set_ptr(button, sel("setImage:"), tray_img);
+                    }
+                } else {
+                    send_set_ptr(button, sel("setTitle:"), ns_string("Vol"));
+                }
+            }
+            self.status_item = status_item;
+            self.tray_added = !status_item.is_null();
+            log_line("Tray", &format!("Added NSStatusBar item: ok={}", self.tray_added));
+        }
+    }
+
+    unsafe fn apply_geometry(&mut self, left: f64, top_cg: f64, scale_pct: u32) {
+        let clamped_pct = scale_pct.clamp(70, 200);
+        let (nw, nh) = scaled_canvas_size(clamped_pct);
+        self.scale_pct = clamped_pct;
+        if nw != self.cur_w || nh != self.cur_h {
+            self.cur_w = nw;
+            self.cur_h = nh;
+            self.premult_pixels.resize((nw * nh) as usize, 0);
+        }
+        self.win_left = left.clamp(0.0, (self.screen_w - nw as f64).max(0.0));
+        self.win_top_cg = top_cg.clamp(0.0, (self.screen_h - nh as f64).max(0.0));
+        let bottom_cocoa = (self.screen_h - self.win_top_cg - nh as f64).max(0.0);
+        let rect = CGRect {
+            origin: CGPoint {
+                x: self.win_left,
+                y: bottom_cocoa,
+            },
+            size: CGSize {
+                width: nw as f64,
+                height: nh as f64,
+            },
+        };
+        let set_frame: unsafe extern "C" fn(*mut c_void, *mut c_void, CGRect, i8) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        set_frame(self.ns_window, sel("setFrame:display:"), rect, 0);
+    }
+
+    unsafe fn position_default_or_custom(&mut self, settings: &AppSettings) {
+        let (nw, nh) = scaled_canvas_size(settings.osd_scale_pct);
+        let left = settings
+            .osd_pos_x
+            .map(|x| x as f64)
+            .unwrap_or((self.screen_w - nw as f64) * 0.5);
+        let top_cg = settings
+            .osd_pos_y
+            .map(|y| y as f64)
+            .unwrap_or((self.screen_h - 48.0 - nh as f64).max(0.0));
+        self.apply_geometry(left, top_cg, settings.osd_scale_pct);
+    }
+
+    unsafe fn position_at_cursor(&mut self, mx: f32, my: f32, scale_pct: u32, vol: f32) {
+        let s = (scale_pct.clamp(70, 200) as f32) / 100.0;
+        let ox = (CANVAS_W - PILL_W) as f32 * 0.5;
+        let oy = (CANVAS_H - PILL_H) as f32 * 0.5;
+        let knob_lx = ox + BAR_X as f32 + BAR_W as f32 * vol.clamp(0.0, 1.0);
+        let knob_ly = oy + PILL_H as f32 * 0.5;
+        let left = mx as f64 - (knob_lx * s) as f64;
+        let top_cg = my as f64 - (knob_ly * s) as f64;
+        self.apply_geometry(left, top_cg, scale_pct);
+    }
+
+    unsafe fn cursor_top_left(&self) -> (f32, f32) {
+        let mouse_loc: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGPoint =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let p = mouse_loc(cls("NSEvent"), sel("mouseLocation"));
+        (p.x as f32, (self.screen_h - p.y) as f32)
     }
 
     unsafe fn show(&self) {
@@ -579,14 +699,18 @@ impl MacWindowHost {
         if engine.settings.gaming_mode {
             return;
         }
+        let s = (self.scale_pct.clamp(70, 200) as f64) / 100.0;
+        let pad_s = BG_PAD as f64 * s;
+        let cap_w = (BG_W as f64 * s).round().max(1.0);
+        let cap_h = (BG_H as f64 * s).round().max(1.0);
         let rect = CGRect {
             origin: CGPoint {
-                x: self.win_left - BG_PAD as f64,
-                y: self.win_top_cg - BG_PAD as f64,
+                x: self.win_left - pad_s,
+                y: self.win_top_cg - pad_s,
             },
             size: CGSize {
-                width: BG_W as f64,
-                height: BG_H as f64,
+                width: cap_w,
+                height: cap_h,
             },
         };
         let img = CGWindowListCreateImage(
@@ -598,8 +722,8 @@ impl MacWindowHost {
         if img.is_null() {
             return;
         }
-        let iw = CGImageGetWidth(img).min(BG_W as usize);
-        let ih = CGImageGetHeight(img).min(BG_H as usize);
+        let iw = CGImageGetWidth(img);
+        let ih = CGImageGetHeight(img);
         let stride = CGImageGetBytesPerRow(img);
         let provider = CGImageGetDataProvider(img);
         let cf_data = if !provider.is_null() {
@@ -607,13 +731,17 @@ impl MacWindowHost {
         } else {
             std::ptr::null()
         };
-        if !cf_data.is_null() {
+        if !cf_data.is_null() && iw > 0 && ih > 0 {
             let ptr = CFDataGetBytePtr(cf_data);
             let len = CFDataGetLength(cf_data) as usize;
             let bytes = std::slice::from_raw_parts(ptr, len);
-            for y in 0..ih {
-                for x in 0..iw {
-                    let off = y * stride + x * 4;
+            let sx_ratio = iw as f32 / BG_W as f32;
+            let sy_ratio = ih as f32 / BG_H as f32;
+            for y in 0..BG_H as usize {
+                let sy = ((y as f32 + 0.5) * sy_ratio).floor().clamp(0.0, (ih - 1) as f32) as usize;
+                for x in 0..BG_W as usize {
+                    let sx = ((x as f32 + 0.5) * sx_ratio).floor().clamp(0.0, (iw - 1) as f32) as usize;
+                    let off = sy * stride + sx * 4;
                     if off + 3 < len {
                         let b = bytes[off] as u32;
                         let g = bytes[off + 1] as u32;
@@ -632,18 +760,34 @@ impl MacWindowHost {
     unsafe fn present(&mut self, engine: &mut OsdEngine) {
         if engine.frame_dirty {
             engine.compose_frame_pixels();
-            for (d, &c) in self.premult_pixels.iter_mut().zip(engine.out_pixels.iter()) {
-                let a = (c >> 24) & 0xFF;
-                if a == 0 {
-                    *d = 0;
-                } else if a == 255 {
-                    *d = c;
-                } else {
-                    let r = (((c >> 16) & 0xFF) * a + 127) / 255;
-                    let g = (((c >> 8) & 0xFF) * a + 127) / 255;
-                    let b = ((c & 0xFF) * a + 127) / 255;
-                    *d = (a << 24) | (r << 16) | (g << 8) | b;
-                }
+            if engine.last_frame_flat {
+                blit_2x_region_premul_alpha(
+                    &engine.pill_pixels,
+                    PILL_W * SS,
+                    PILL_H * SS,
+                    ((CANVAS_W - PILL_W) / 2) * SS,
+                    ((CANVAS_H - PILL_H) / 2) * SS,
+                    CANVAS_W,
+                    CANVAS_H,
+                    &mut self.premult_pixels,
+                    self.cur_w,
+                    self.cur_h,
+                    255,
+                );
+            } else {
+                blit_2x_region_premul_alpha(
+                    &engine.hi_pixels,
+                    CANVAS_W * SS,
+                    CANVAS_H * SS,
+                    0,
+                    0,
+                    CANVAS_W,
+                    CANVAS_H,
+                    &mut self.premult_pixels,
+                    self.cur_w,
+                    self.cur_h,
+                    255,
+                );
             }
         }
 
@@ -657,10 +801,10 @@ impl MacWindowHost {
         let cs = CGColorSpaceCreateDeviceRGB();
         let ctx = CGBitmapContextCreate(
             self.premult_pixels.as_mut_ptr() as *mut c_void,
-            CANVAS_W as usize,
-            CANVAS_H as usize,
+            self.cur_w as usize,
+            self.cur_h as usize,
             8,
-            (CANVAS_W * 4) as usize,
+            (self.cur_w * 4) as usize,
             cs,
             K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST | K_CG_BITMAP_BYTE_ORDER_32_LITTLE,
         );
@@ -703,6 +847,8 @@ impl MacWindowHost {
         let event_win: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const c_void);
 
+        let inv_scale = 100.0 / (self.scale_pct.clamp(70, 200) as f64);
+
         loop {
             let ev = next_event(
                 app,
@@ -718,9 +864,11 @@ impl MacWindowHost {
             if event_win(ev, sel("window")) == self.ns_window {
                 let etype = event_type(ev, sel("type"));
                 let loc = event_loc(ev, sel("locationInWindow"));
-                let client_x = loc.x.round() as i32;
-                let px = loc.x as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
-                let py = (CANVAS_H as f64 - loc.y) as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
+                let lx = loc.x * inv_scale;
+                let ly = (self.cur_h as f64 - loc.y) * inv_scale;
+                let client_x = lx.round() as i32;
+                let px = lx as f32 - (CANVAS_W - PILL_W) as f32 * 0.5;
+                let py = ly as f32 - (CANVAS_H - PILL_H) as f32 * 0.5;
                 match etype {
                     1 => {
                         // NSLeftMouseDown
@@ -813,21 +961,65 @@ pub(crate) fn apply_start_at_login(enabled: bool) {
 }
 
 pub fn run_osd_app() {
+    install_panic_hook();
     let settings = load_settings();
+    set_debug_logging_enabled(settings.debug_logging);
+    log_line(
+        "Startup",
+        &format!(
+            "macOS v{} hide_tray={} gaming={} gesture={} dir={} pos=({:?},{:?}) scale={}%",
+            env!("CARGO_PKG_VERSION"),
+            settings.hide_tray_icon,
+            settings.gaming_mode,
+            settings.gesture_enabled,
+            settings.gesture_direction.as_str(),
+            settings.osd_pos_x,
+            settings.osd_pos_y,
+            settings.osd_scale_pct,
+        ),
+    );
     apply_start_at_login(settings.start_with_windows);
     let mut engine = OsdEngine::new(settings);
+    let mut gesture = CircleGestureDetector::new();
+    gesture.apply_config(
+        settings.gesture_min_turns,
+        settings.gesture_max_turns,
+        settings.gesture_strict_turns,
+        settings.gesture_direction,
+        settings.gesture_min_size_px,
+        settings.gesture_max_size_px,
+        settings.gesture_min_speed_px_s,
+    );
     let audio = MacAudioController::new();
     let init_vol = f32::from_bits(audio.shared.latest_vol.load(Ordering::Acquire));
     let init_muted = audio.shared.latest_muted.load(Ordering::Acquire);
     let _ = engine.on_external_volume(init_vol, init_muted);
 
-    let mut host = unsafe { MacWindowHost::new() };
+    let mut host = unsafe { MacWindowHost::new(&settings) };
     let mut last_cfg_stamp = config_modified_stamp();
     let mut last_test_stamp = test_trigger_stamp();
 
     loop {
         unsafe {
             host.pump_appkit_events(&mut engine, &audio);
+        }
+
+        // Poll NSEvent mouseLocation for circle gesture while OSD is hidden
+        if !engine.visible && engine.settings.gesture_enabled {
+            let (mx, my) = unsafe { host.cursor_top_left() };
+            let now_ms = engine.elapsed_ms();
+            if let Some(_dir) = gesture.push(mx, my, now_ms) {
+                log_line("Gesture", &format!("Triggered circle gesture at ({mx:.0}, {my:.0})"));
+                let (show, _) = engine.show_volume(engine.last_vol.max(0.0), engine.last_muted, 1);
+                if show {
+                    unsafe {
+                        host.position_at_cursor(mx, my, engine.settings.osd_scale_pct, engine.last_vol.max(0.0));
+                        host.capture_backdrop(&mut engine, true);
+                        host.present(&mut engine);
+                        host.show();
+                    }
+                }
+            }
         }
 
         // Fallback CoreAudio poll keeps device switches & keyboard volume keys ultra responsive
@@ -841,7 +1033,9 @@ pub fn run_osd_app() {
             let was_visible = engine.visible;
             let (show, _) = engine.on_external_volume(cur_vol, cur_muted);
             if show && !was_visible {
+                log_line("Audio", &format!("Show vol={cur_vol:.2} muted={cur_muted}"));
                 unsafe {
+                    host.position_default_or_custom(&engine.settings);
                     host.capture_backdrop(&mut engine, true);
                     host.present(&mut engine);
                     host.show();
@@ -853,10 +1047,35 @@ pub fn run_osd_app() {
         if cfg_stamp != last_cfg_stamp {
             last_cfg_stamp = cfg_stamp;
             let new_settings = load_settings();
+            set_debug_logging_enabled(new_settings.debug_logging);
+            log_line(
+                "Settings",
+                &format!(
+                    "Reloaded: hide_tray={} gaming={} gesture={} dir={} pos=({:?},{:?}) scale={}%",
+                    new_settings.hide_tray_icon,
+                    new_settings.gaming_mode,
+                    new_settings.gesture_enabled,
+                    new_settings.gesture_direction.as_str(),
+                    new_settings.osd_pos_x,
+                    new_settings.osd_pos_y,
+                    new_settings.osd_scale_pct,
+                ),
+            );
             apply_start_at_login(new_settings.start_with_windows);
             engine.apply_settings(new_settings);
-            if engine.visible {
-                unsafe {
+            gesture.apply_config(
+                new_settings.gesture_min_turns,
+                new_settings.gesture_max_turns,
+                new_settings.gesture_strict_turns,
+                new_settings.gesture_direction,
+                new_settings.gesture_min_size_px,
+                new_settings.gesture_max_size_px,
+                new_settings.gesture_min_speed_px_s,
+            );
+            unsafe {
+                host.sync_tray_icon(new_settings.hide_tray_icon);
+                host.position_default_or_custom(&new_settings);
+                if engine.visible {
                     host.capture_backdrop(&mut engine, true);
                     host.present(&mut engine);
                 }
@@ -869,6 +1088,7 @@ pub fn run_osd_app() {
             let (show, _) = engine.show_volume(engine.last_vol.max(0.0), engine.last_muted, 1);
             if show {
                 unsafe {
+                    host.position_default_or_custom(&engine.settings);
                     host.capture_backdrop(&mut engine, true);
                     host.present(&mut engine);
                     host.show();
@@ -893,8 +1113,8 @@ pub fn run_osd_app() {
             let sleep_ms = if engine.settings.gaming_mode { 33 } else { 8 };
             std::thread::sleep(Duration::from_millis(sleep_ms));
         } else {
-            // Sleep lightly when hidden (~0% CPU) while checking CoreAudio / config changes
-            std::thread::sleep(Duration::from_millis(45));
+            let sleep_ms = if engine.settings.gesture_enabled { 30 } else { 45 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     }
 }

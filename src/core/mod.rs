@@ -1732,6 +1732,170 @@ pub(crate) fn render_liquid_glass_capsule_knob(
     }
 }
 
+/// Blits a 2x-supersampled straight-alpha ARGB region placed at `(off_x2, off_y2)` inside
+/// a `(logical_w * SS) x (logical_h * SS)` canvas directly into a premultiplied ARGB buffer
+/// of size `dst_w x dst_h`, applying global `opacity` (0..=255). Used by macOS & Linux so
+/// scaling from 70% to 200% never upscales past native 2x resolution.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn blit_2x_region_premul_alpha(
+    src: &[u32],
+    src_w2: i32,
+    src_h2: i32,
+    off_x2: i32,
+    off_y2: i32,
+    logical_w: i32,
+    logical_h: i32,
+    dst: &mut [u32],
+    dst_w: i32,
+    dst_h: i32,
+    opacity: u8,
+) {
+    dst.fill(0);
+    if opacity == 0 || src.is_empty() || src_w2 <= 0 || src_h2 <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return;
+    }
+
+    let op = opacity as u32;
+    let premul = |c: u32| -> u32 {
+        let a = (((c >> 24) & 0xFF) * op + 127) / 255;
+        if a == 0 {
+            0
+        } else {
+            let r = (((c >> 16) & 0xFF) * a + 127) / 255;
+            let g = (((c >> 8) & 0xFF) * a + 127) / 255;
+            let b = ((c & 0xFF) * a + 127) / 255;
+            (a << 24) | (r << 16) | (g << 8) | b
+        }
+    };
+
+    let full_w2 = logical_w * SS;
+    let full_h2 = logical_h * SS;
+
+    // Exact 200% scale: direct 1:1 native copy from the 2x buffer.
+    if dst_w == full_w2 && dst_h == full_h2 {
+        let copy_h = src_h2.min(dst_h - off_y2).max(0);
+        let copy_w = src_w2.min(dst_w - off_x2).max(0);
+        for sy in 0..copy_h {
+            let dy = off_y2 + sy;
+            if dy < 0 || dy >= dst_h {
+                continue;
+            }
+            let srow = (sy * src_w2) as usize;
+            let drow = (dy * dst_w + off_x2) as usize;
+            for sx in 0..copy_w {
+                let dx = off_x2 + sx;
+                if dx < 0 || dx >= dst_w {
+                    continue;
+                }
+                dst[drow + sx as usize] = premul(src[srow + sx as usize]);
+            }
+        }
+        return;
+    }
+
+    // Exact 100% scale: fast 2x2 box downsample.
+    if dst_w == logical_w && dst_h == logical_h && (off_x2 & 1) == 0 && (off_y2 & 1) == 0 {
+        let ox = off_x2 / 2;
+        let oy = off_y2 / 2;
+        let lh = (src_h2 / 2).min(dst_h - oy).max(0);
+        let lw = (src_w2 / 2).min(dst_w - ox).max(0);
+        for y in 0..lh {
+            let dy = oy + y;
+            if dy < 0 || dy >= dst_h {
+                continue;
+            }
+            let sy = (y * 2) as usize;
+            let drow = (dy * dst_w + ox) as usize;
+            for x in 0..lw {
+                let dx = ox + x;
+                if dx < 0 || dx >= dst_w {
+                    continue;
+                }
+                let sx = (x * 2) as usize;
+                let c00 = src[sy * src_w2 as usize + sx];
+                let c10 = src[sy * src_w2 as usize + sx + 1];
+                let c01 = src[(sy + 1) * src_w2 as usize + sx];
+                let c11 = src[(sy + 1) * src_w2 as usize + sx + 1];
+                let a = (((c00 >> 24) & 0xFF) + ((c10 >> 24) & 0xFF) + ((c01 >> 24) & 0xFF) + ((c11 >> 24) & 0xFF) + 2) >> 2;
+                let r = (((c00 >> 16) & 0xFF) + ((c10 >> 16) & 0xFF) + ((c01 >> 16) & 0xFF) + ((c11 >> 16) & 0xFF) + 2) >> 2;
+                let g = (((c00 >> 8) & 0xFF) + ((c10 >> 8) & 0xFF) + ((c01 >> 8) & 0xFF) + ((c11 >> 8) & 0xFF) + 2) >> 2;
+                let b = ((c00 & 0xFF) + (c10 & 0xFF) + (c01 & 0xFF) + (c11 & 0xFF) + 2) >> 2;
+                dst[drow + x as usize] = premul((a << 24) | (r << 16) | (g << 8) | b);
+            }
+        }
+        return;
+    }
+
+    // General scale (70%-199%): fast premultiplied bilinear resampling from the 2x buffer.
+    let inv_sx = full_w2 as f32 / dst_w as f32;
+    let inv_sy = full_h2 as f32 / dst_h as f32;
+    let max_x = src_w2 - 1;
+    let max_y = src_h2 - 1;
+    let op_f = op as f32 / 255.0;
+    let sample_pm = |ix: i32, iy: i32| -> (f32, f32, f32, f32) {
+        if ix < 0 || ix > max_x || iy < 0 || iy > max_y {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let c = src[(iy * src_w2 + ix) as usize];
+        let a = ((c >> 24) & 0xFF) as f32 * op_f;
+        if a <= 0.0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let af = a / 255.0;
+        (
+            ((c >> 16) & 0xFF) as f32 * af,
+            ((c >> 8) & 0xFF) as f32 * af,
+            (c & 0xFF) as f32 * af,
+            a,
+        )
+    };
+
+    for dy in 0..dst_h {
+        let sy_f = (dy as f32 + 0.5) * inv_sy - 0.5 - off_y2 as f32;
+        if sy_f < -1.0 || sy_f > src_h2 as f32 {
+            continue;
+        }
+        let drow = (dy * dst_w) as usize;
+        let y0 = sy_f.floor() as i32;
+        let y1 = y0 + 1;
+        let fy = sy_f - y0 as f32;
+        let one_fy = 1.0 - fy;
+        for dx in 0..dst_w {
+            let sx_f = (dx as f32 + 0.5) * inv_sx - 0.5 - off_x2 as f32;
+            if sx_f < -1.0 || sx_f > src_w2 as f32 {
+                continue;
+            }
+            let x0 = sx_f.floor() as i32;
+            let x1 = x0 + 1;
+            let fx = sx_f - x0 as f32;
+            let one_fx = 1.0 - fx;
+            let w00 = one_fx * one_fy;
+            let w10 = fx * one_fy;
+            let w01 = one_fx * fy;
+            let w11 = fx * fy;
+            let p00 = sample_pm(x0, y0);
+            let p10 = sample_pm(x1, y0);
+            let p01 = sample_pm(x0, y1);
+            let p11 = sample_pm(x1, y1);
+            let a = (p00.3 * w00 + p10.3 * w10 + p01.3 * w01 + p11.3 * w11)
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            if a > 0 {
+                let r = (p00.0 * w00 + p10.0 * w10 + p01.0 * w01 + p11.0 * w11)
+                    .round()
+                    .clamp(0.0, a as f32) as u32;
+                let g = (p00.1 * w00 + p10.1 * w10 + p01.1 * w01 + p11.1 * w11)
+                    .round()
+                    .clamp(0.0, a as f32) as u32;
+                let b = (p00.2 * w00 + p10.2 * w10 + p01.2 * w01 + p11.2 * w11)
+                    .round()
+                    .clamp(0.0, a as f32) as u32;
+                dst[drow + dx as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,5 +1921,27 @@ mod tests {
         assert!(engine.set_auto_gaming_active(false));
         assert!(!engine.settings.gaming_mode);
         assert!(!engine.manual_gaming_mode);
+    }
+
+    #[test]
+    fn blit_2x_region_handles_100_150_200_percent() {
+        let src = vec![0x80_FF_00_00u32; (4 * 4) as usize];
+        // 100%: 4x4 logical, src 2x2 logical centered at (1, 1) -> (2, 2) in 2x
+        let mut d100 = vec![0u32; 4 * 4];
+        blit_2x_region_premul_alpha(&src, 4, 4, 2, 2, 4, 4, &mut d100, 4, 4, 255);
+        assert_eq!(d100[1 * 4 + 1], 0x80_80_00_00);
+        assert_eq!(d100[0], 0);
+
+        // 200%: 8x8 output exact 1:1 copy
+        let mut d200 = vec![0u32; 8 * 8];
+        blit_2x_region_premul_alpha(&src, 4, 4, 2, 2, 4, 4, &mut d200, 8, 8, 255);
+        assert_eq!(d200[2 * 8 + 2], 0x80_80_00_00);
+        assert_eq!(d200[0], 0);
+
+        // 150%: 6x6 output with 50% opacity
+        let mut d150 = vec![0u32; 6 * 6];
+        blit_2x_region_premul_alpha(&src, 4, 4, 2, 2, 4, 4, &mut d150, 6, 6, 128);
+        let center = d150[2 * 6 + 2];
+        assert!(((center >> 24) & 0xFF) > 50 && ((center >> 24) & 0xFF) < 75);
     }
 }
