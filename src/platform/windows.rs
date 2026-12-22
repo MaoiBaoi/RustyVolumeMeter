@@ -2028,7 +2028,23 @@ impl Win32Host {
                     dst_w,
                     dst_h,
                 );
-                // Render crisp native hinted Segoe UI digits directly at destination pixel size.
+            } else {
+                blit_2x_region_to_dib(
+                    &self.engine.hi_pixels,
+                    CANVAS_W * ss,
+                    CANVAS_H * ss,
+                    0,
+                    0,
+                    CANVAS_W,
+                    CANVAS_H,
+                    dst,
+                    dst_w,
+                    dst_h,
+                );
+            }
+            // Always draw crisp native hinted Segoe UI digits directly at destination pixel size
+            // (including during the subtle 3D micro-tilt so text never snaps from blurry to sharp).
+            {
                 let s = self.osd_scale();
                 let light_bg = self.engine.bg_luma > 0.52 && !self.engine.settings.gaming_mode;
                 let (tr, tg, tb, ta) = if light_bg {
@@ -2046,8 +2062,11 @@ impl Win32Host {
                 let text_h = (22.0 * s).round().max(14.0) as i32;
                 let off_x = (CANVAS_W - PILL_W) as f32 * 0.5;
                 let off_y = (CANVAS_H - PILL_H) as f32 * 0.5;
-                let right_edge = ((off_x + (PILL_W - 16) as f32) * s).round() as i32;
-                let cy = ((off_y + PILL_H as f32 * 0.5) * s).round() as i32;
+                // Subtle micro-offset tracking the pill's 3D tilt (stays crisp & aligned).
+                let tilt_dx = (self.engine.yaw_deg * 0.20 * 0.25 * s).round() as i32;
+                let tilt_dy = (-self.engine.pitch_deg * 0.20 * 0.20 * s).round() as i32;
+                let right_edge = ((off_x + (PILL_W - 16) as f32) * s).round() as i32 + tilt_dx;
+                let cy = ((off_y + PILL_H as f32 * 0.5) * s).round() as i32 + tilt_dy;
                 let dt_flags = (windows::Win32::Graphics::Gdi::DT_RIGHT
                     | windows::Win32::Graphics::Gdi::DT_VCENTER
                     | windows::Win32::Graphics::Gdi::DT_SINGLELINE)
@@ -2068,19 +2087,6 @@ impl Win32Host {
                     tg,
                     tb,
                     ta,
-                );
-            } else {
-                blit_2x_region_to_dib(
-                    &self.engine.hi_pixels,
-                    CANVAS_W * ss,
-                    CANVAS_H * ss,
-                    0,
-                    0,
-                    CANVAS_W,
-                    CANVAS_H,
-                    dst,
-                    dst_w,
-                    dst_h,
                 );
             }
             if self.placement_mode {

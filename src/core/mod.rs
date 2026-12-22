@@ -774,7 +774,6 @@ impl OsdEngine {
             ((cap_cx + half_cap - 1.5) - BAR_X as f32).round().min(BAR_W as f32) as i32
         };
 
-        let is_flat = (self.pitch_deg * 0.20).abs() < 0.08 && (self.yaw_deg * 0.20).abs() < 0.08;
         overlay_ui::draw_osd_foreground_opt(
             &mut self.pill_pixels,
             self.muted,
@@ -782,7 +781,7 @@ impl OsdEngine {
             self.pulse,
             light_bg,
             fill_w,
-            !(is_flat && self.skip_flat_text),
+            !self.skip_flat_text,
         );
 
         // 3. Refracting LiquidGlass capsule knob OVER the spectrum bar
