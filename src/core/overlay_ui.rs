@@ -1,7 +1,7 @@
 use crate::core::{sd_rounded_box, BAR_H, BAR_W, BAR_X, BAR_Y, PILL_H, PILL_W, SS};
 
 /// Renders the recessed track groove, 8-stop spectrum bar, animated speaker icon,
-/// and crisp percentage label directly into `pill_pixels` using pure-Rust 2x SS SDF.
+/// and (optionally) percentage label directly into `pill_pixels` using pure-Rust 2x SS SDF.
 pub fn draw_osd_foreground(
     pill_pixels: &mut [u32],
     muted: bool,
@@ -9,6 +9,18 @@ pub fn draw_osd_foreground(
     pulse: f32,
     light_bg: bool,
     fill_w: i32,
+) {
+    draw_osd_foreground_opt(pill_pixels, muted, display_vol, pulse, light_bg, fill_w, true);
+}
+
+pub fn draw_osd_foreground_opt(
+    pill_pixels: &mut [u32],
+    muted: bool,
+    display_vol: f32,
+    pulse: f32,
+    light_bg: bool,
+    fill_w: i32,
+    draw_text: bool,
 ) {
     let w = PILL_W * SS;
     let h = PILL_H * SS;
@@ -59,14 +71,16 @@ pub fn draw_osd_foreground(
     }
 
     // 4. Right-aligned percentage or "Mute" label
-    let label = if muted {
-        "Mute".to_string()
-    } else {
-        format!("{}", (display_vol * 100.0).round() as i32)
-    };
-    let box_right = (PILL_W - 16) as f32;
-    let center_y = PILL_H as f32 * 0.5;
-    draw_vector_text_right(pill_pixels, w, h, &label, box_right, center_y, fg_color);
+    if draw_text {
+        let label = if muted {
+            "Mute".to_string()
+        } else {
+            format!("{}", (display_vol * 100.0).round() as i32)
+        };
+        let box_right = (PILL_W - 16) as f32;
+        let center_y = PILL_H as f32 * 0.5;
+        draw_vector_text_right(pill_pixels, w, h, &label, box_right, center_y, fg_color);
+    }
 }
 
 #[inline]
@@ -125,8 +139,8 @@ pub(crate) fn draw_rounded_rect_solid(
         for x in min_x..=max_x {
             let px = x as f32 * inv_ss;
             let sd = sd_rounded_box(px - cx, py - cy, hw, hh, rad);
-            if sd < 0.65 {
-                let cov = (0.65 - sd).clamp(0.0, 1.0);
+            if sd < 0.35 {
+                let cov = ((0.28 - sd) / 0.56).clamp(0.0, 1.0);
                 blend_pixel_over(&mut buf[row + x as usize], sr, sg, sb, src_a * cov);
             }
         }
@@ -193,8 +207,8 @@ pub(crate) fn draw_spectrum_bar(
         for x in min_x..=max_x {
             let px = x as f32 * inv_ss;
             let sd = sd_rounded_box(px - cx, py - cy, hw, hh, rad);
-            if sd < 0.65 {
-                let cov = (0.65 - sd).clamp(0.0, 1.0);
+            if sd < 0.35 {
+                let cov = ((0.28 - sd) / 0.56).clamp(0.0, 1.0);
                 let (sr, sg, sb) = spectrum_gradient_color((px - grad_x0) / span);
                 blend_pixel_over(&mut buf[row + x as usize], sr, sg, sb, cov);
             }
@@ -241,8 +255,8 @@ fn draw_capsule_stroke(
         for x in min_x..=max_x {
             let px = x as f32 * inv_ss;
             let d = dist_segment(px, py, ax, ay, bx, by) - half_thick;
-            if d < 0.65 {
-                let cov = (0.65 - d).clamp(0.0, 1.0);
+            if d < 0.35 {
+                let cov = ((0.28 - d) / 0.56).clamp(0.0, 1.0);
                 blend_pixel_over(&mut buf[row + x as usize], r, g, b, a_norm * cov);
             }
         }
@@ -284,8 +298,8 @@ fn draw_arc_stroke(
             let ex = cx + rx * clamped.cos();
             let ey = cy + ry * clamped.sin();
             let d = ((px - ex).powi(2) + (py - ey).powi(2)).sqrt() - half_thick;
-            if d < 0.65 {
-                let cov = (0.65 - d).clamp(0.0, 1.0);
+            if d < 0.35 {
+                let cov = ((0.28 - d) / 0.56).clamp(0.0, 1.0);
                 blend_pixel_over(&mut buf[row + x as usize], r, g, b, a_norm * cov);
             }
         }
@@ -344,8 +358,8 @@ pub(crate) fn draw_speaker_icon(
                 min_d = min_d.min(dist_segment(px, py, ax, ay, bx, by));
             }
             let sd = if inside { -min_d } else { min_d };
-            if sd < 0.60 {
-                let cov = (0.60 - sd).clamp(0.0, 1.0);
+            if sd < 0.35 {
+                let cov = ((0.28 - sd) / 0.56).clamp(0.0, 1.0);
                 blend_pixel_over(&mut buf[row + px_i as usize], r, g, b, a_norm * cov);
             }
         }

@@ -147,11 +147,25 @@ pub struct MixerBlurCache {
     valid: bool,
     pill_buf: Vec<u32>,
     knob_buf: Vec<u32>,
+    skip_text: bool,
+    last_light_bg: bool,
 }
 
 impl MixerBlurCache {
     pub fn set_locked_light_bg(&mut self, locked: Option<bool>) {
         self.locked_light_bg = locked;
+    }
+
+    pub fn set_skip_text(&mut self, skip: bool) {
+        self.skip_text = skip;
+    }
+
+    pub fn last_light_bg(&self) -> bool {
+        self.last_light_bg
+    }
+
+    pub fn pill_pixels(&self) -> &[u32] {
+        &self.pill_buf
     }
 }
 
@@ -229,9 +243,12 @@ pub fn render_mixer_frame_cached(
         .round()
         .clamp(PILL_H as f32, target_h as f32) as i32;
 
-    out_pixels.fill(0);
+    if !cache.skip_text {
+        out_pixels.fill(0);
+    }
 
     // Prepare blurred background & estimate luminance (only re-blur when source changed).
+    // Note: blur_h already covers the FULL expanded target_h, so do NOT rebuild per pill_h frame.
     let bg_count = (bg_w * bg_h) as usize;
     let blur_h = (BG_PAD + MIXER_OY + target_h + BG_PAD).min(bg_h);
     let mut bg_luma = 0.25f32;
@@ -242,7 +259,6 @@ pub fn render_mixer_frame_cached(
             || cache.prev_bg_h != bg_h
             || cache.prev_blur_h != blur_h
             || cache.prev_live_blur != live_blur_mode
-            || cache.prev_pill_h != pill_h
             || cache.prev_bg_src.len() != blur_count
             || cache.prev_bg_src.as_slice() != &bg_src[..blur_count];
         if need_rebuild {
@@ -301,6 +317,8 @@ pub fn render_mixer_frame_cached(
     };
 
     let light_bg = cache.locked_light_bg.unwrap_or(bg_luma > 0.52);
+    cache.last_light_bg = light_bg && !gaming_mode;
+    let skip_text = cache.skip_text;
     let knob_scratch = &mut cache.knob_buf;
     let knob_pitch = mouse_ny * 0.4;
     let knob_yaw = mouse_nx * 0.4;
@@ -372,7 +390,11 @@ pub fn render_mixer_frame_cached(
                     168.0 + rim_line * 0.8,
                 )
             } else {
-                let (nx, ny) = rounded_box_gradient(lx, ly, half_w - 1.5, half_h - 1.5, rad - 1.5);
+                let (nx, ny) = if depth < BEZEL_WIDTH && !disable_refraction {
+                    rounded_box_gradient(lx, ly, half_w - 1.5, half_h - 1.5, rad - 1.5)
+                } else {
+                    (0.0, 0.0)
+                };
                 let bend = if disable_refraction { 0.0 } else { lens_curve * 10.2 };
                 let disp = if disable_refraction { 0.0 } else { lens_curve * 1.65 };
                 let eff_clarity = if live_blur_mode {
@@ -440,9 +462,8 @@ pub fn render_mixer_frame_cached(
             if !gaming_mode {
                 let theta = ly.atan2(lx * 0.20);
                 let (sin_t, cos_t) = theta.sin_cos();
-                let (sin_2t, cos_2t) = (2.0 * theta).sin_cos();
-                let (sin_w1, cos_w1) = (2.0 * theta + depth * 0.24).sin_cos();
-                let (sin_w2, cos_w2) = (3.0 * theta - ly * 0.12).sin_cos();
+                let sin_2t = 2.0 * sin_t * cos_t;
+                let cos_2t = cos_t * cos_t - sin_t * sin_t;
 
                 // Exact razor-thin Gaussian rim from core/mod.rs init_pill_geometry()
                 let rim_base = if depth < 3.2 {
@@ -451,7 +472,6 @@ pub fn render_mixer_frame_cached(
                 } else {
                     0.0
                 };
-                let base_diag = (0.5 + 0.5 * (2.0 * (theta - 0.65)).cos()).powf(2.2);
 
                 let cos1 = cos_t * cos_o + sin_t * sin_o;
                 let cos2 = cos_2t * cos_2o + sin_2t * sin_2o;
@@ -460,16 +480,19 @@ pub fn render_mixer_frame_cached(
                 let dual_lobe = u2 * (0.62 + 0.38 * u2);
                 let primary_lobe = u1 * (0.62 + 0.38 * u1);
 
-                let wave1 = sin_w1 * cos_2o - cos_w1 * sin_2o;
-                let wave2 = cos_w2 * cos_3o + sin_w2 * sin_3o;
-                let caustic_field = (wave1 + wave2) * 0.5;
-                let caustic_ridge = if caustic_field > 0.0 {
-                    caustic_field * (0.62 + 0.38 * caustic_field)
+                let (caustic_field, caustic_ridge) = if caustic_scale > 0.0 {
+                    let (sin_w1, cos_w1) = (2.0 * theta + depth * 0.24).sin_cos();
+                    let (sin_w2, cos_w2) = (3.0 * theta - ly * 0.12).sin_cos();
+                    let wave1 = sin_w1 * cos_2o - cos_w1 * sin_2o;
+                    let wave2 = cos_w2 * cos_3o + sin_w2 * sin_3o;
+                    let cf = (wave1 + wave2) * 0.5;
+                    let cr = if cf > 0.0 { cf * (0.62 + 0.38 * cf) } else { 0.0 };
+                    (cf, cr)
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
 
-                let (cr, cg, cb) = if disable_refraction {
+                let (cr, cg, cb) = if disable_refraction || (caustic_scale <= 0.0 && rim_base <= 0.0) {
                     (1.0, 1.0, 1.0)
                 } else {
                     let spec_t = (2.0 * theta + lx * 0.014 - two_orbit) + caustic_field * 1.35;
@@ -494,6 +517,7 @@ pub fn render_mixer_frame_cached(
                 }
 
                 if rim_base > 0.0 {
+                    let base_diag = (0.5 + 0.5 * (2.0 * (theta - 0.65)).cos()).powf(2.2);
                     let corner_energy = dual_lobe * 0.72 + primary_lobe * 0.22 + base_diag * 0.24;
                     let rim_boost = rim_base * (0.18 + corner_energy) * rim_scale;
                     if disable_refraction {
@@ -591,15 +615,17 @@ pub fn render_mixer_frame_cached(
     } else {
         format!("{}", (master_vol.clamp(0.0, 1.0) * 100.0).round() as i32)
     };
-    draw_vector_text_right(
-        pill,
-        pw,
-        ph,
-        &m_label,
-        (PILL_W - 18) as f32,
-        PILL_H as f32 * 0.5,
-        fg_color,
-    );
+    if !skip_text {
+        draw_vector_text_right(
+            pill,
+            pw,
+            ph,
+            &m_label,
+            (PILL_W - 18) as f32,
+            PILL_H as f32 * 0.5,
+            fg_color,
+        );
+    }
 
     // 3. Subtle divider + up to 4 visible app rows (clipped by pill_h during expand animation)
     if !apps.is_empty() && pill_h > MIXER_DIVIDER_Y + 4 {
@@ -719,15 +745,17 @@ pub fn render_mixer_frame_cached(
         } else {
             format!("{}", (app.volume.clamp(0.0, 1.0) * 100.0).round() as i32)
         };
-        draw_vector_text_right(
-            pill,
-            pw,
-            ph,
-            &label,
-            (PILL_W - 18) as f32,
-            row_cy,
-            fg_color,
-        );
+        if !skip_text {
+            draw_vector_text_right(
+                pill,
+                pw,
+                ph,
+                &label,
+                (PILL_W - 18) as f32,
+                row_cy,
+                fg_color,
+            );
+        }
     }
 
     // 4. Right-edge draggable scrollbar with smooth hover expansion (centered on track axis)
@@ -764,25 +792,27 @@ pub fn render_mixer_frame_cached(
         draw_rounded_rect_solid(pill, pw, ph, track_x, thumb_y, sb_w, thumb_h, sb_r, sb_thumb_col);
     }
 
-    // 5. Downsample 2x SS pill into out_pixels at (MIXER_OX, MIXER_OY)
-    for y in 0..pill_h {
-        let sy = (y * SS) as usize;
-        let dy = MIXER_OY + y;
-        if dy < 0 || dy >= MIXER_MAX_CANVAS_H {
-            continue;
-        }
-        let dst_row = (dy * MIXER_W) as usize;
-        for x in 0..PILL_W {
-            let sx = (x * SS) as usize;
-            let c00 = pill[sy * pw as usize + sx];
-            let c10 = pill[sy * pw as usize + sx + 1];
-            let c01 = pill[(sy + 1) * pw as usize + sx];
-            let c11 = pill[(sy + 1) * pw as usize + sx + 1];
-            let a = (((c00 >> 24) & 0xFF) + ((c10 >> 24) & 0xFF) + ((c01 >> 24) & 0xFF) + ((c11 >> 24) & 0xFF) + 2) >> 2;
-            let r = (((c00 >> 16) & 0xFF) + ((c10 >> 16) & 0xFF) + ((c01 >> 16) & 0xFF) + ((c11 >> 16) & 0xFF) + 2) >> 2;
-            let g = (((c00 >> 8) & 0xFF) + ((c10 >> 8) & 0xFF) + ((c01 >> 8) & 0xFF) + ((c11 >> 8) & 0xFF) + 2) >> 2;
-            let b = ((c00 & 0xFF) + (c10 & 0xFF) + (c01 & 0xFF) + (c11 & 0xFF) + 2) >> 2;
-            out_pixels[dst_row + (MIXER_OX + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+    // 5. Downsample 2x SS pill into out_pixels at (MIXER_OX, MIXER_OY) unless caller reads 2x directly.
+    if !skip_text {
+        for y in 0..pill_h {
+            let sy = (y * SS) as usize;
+            let dy = MIXER_OY + y;
+            if dy < 0 || dy >= MIXER_MAX_CANVAS_H {
+                continue;
+            }
+            let dst_row = (dy * MIXER_W) as usize;
+            for x in 0..PILL_W {
+                let sx = (x * SS) as usize;
+                let c00 = pill[sy * pw as usize + sx];
+                let c10 = pill[sy * pw as usize + sx + 1];
+                let c01 = pill[(sy + 1) * pw as usize + sx];
+                let c11 = pill[(sy + 1) * pw as usize + sx + 1];
+                let a = (((c00 >> 24) & 0xFF) + ((c10 >> 24) & 0xFF) + ((c01 >> 24) & 0xFF) + ((c11 >> 24) & 0xFF) + 2) >> 2;
+                let r = (((c00 >> 16) & 0xFF) + ((c10 >> 16) & 0xFF) + ((c01 >> 16) & 0xFF) + ((c11 >> 16) & 0xFF) + 2) >> 2;
+                let g = (((c00 >> 8) & 0xFF) + ((c10 >> 8) & 0xFF) + ((c01 >> 8) & 0xFF) + ((c11 >> 8) & 0xFF) + 2) >> 2;
+                let b = ((c00 & 0xFF) + (c10 & 0xFF) + (c01 & 0xFF) + (c11 & 0xFF) + 2) >> 2;
+                out_pixels[dst_row + (MIXER_OX + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
         }
     }
 

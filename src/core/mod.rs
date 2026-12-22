@@ -126,6 +126,11 @@ pub struct OsdEngine {
     pub pill_pixels: Vec<u32>,
     pub knob_src: Vec<u32>,
     pub hi_pixels: Vec<u32>,
+    /// True when the last `project_pill_3d` took the flat path (`pill_pixels` is authoritative).
+    pub last_frame_flat: bool,
+    /// When true, omits the built-in vector percentage label on flat frames so the platform
+    /// host can render crisp native hinted typography directly at destination resolution.
+    pub skip_flat_text: bool,
     /// Final 296x84 ARGB8888 output frame (`0xAARRGGBB`, straight alpha).
     pub out_pixels: Vec<u32>,
 }
@@ -182,6 +187,8 @@ impl OsdEngine {
             pill_pixels: vec![0; pill_count],
             knob_src: vec![0; pill_count],
             hi_pixels: vec![0; hi_count],
+            last_frame_flat: true,
+            skip_flat_text: false,
             out_pixels: vec![0; out_count],
         }
     }
@@ -767,13 +774,15 @@ impl OsdEngine {
             ((cap_cx + half_cap - 1.5) - BAR_X as f32).round().min(BAR_W as f32) as i32
         };
 
-        overlay_ui::draw_osd_foreground(
+        let is_flat = (self.pitch_deg * 0.20).abs() < 0.08 && (self.yaw_deg * 0.20).abs() < 0.08;
+        overlay_ui::draw_osd_foreground_opt(
             &mut self.pill_pixels,
             self.muted,
             self.display_vol,
             self.pulse,
             light_bg,
             fill_w,
+            !(is_flat && self.skip_flat_text),
         );
 
         // 3. Refracting LiquidGlass capsule knob OVER the spectrum bar
@@ -963,6 +972,7 @@ impl OsdEngine {
         let off_y = (CANVAS_H - PILL_H) / 2;
 
         if pitch_deg.abs() < 0.08 && yaw_deg.abs() < 0.08 {
+            self.last_frame_flat = true;
             self.out_pixels.fill(0);
             for y in 0..PILL_H {
                 let sy = (y * SS) as usize;
@@ -983,6 +993,7 @@ impl OsdEngine {
             return;
         }
 
+        self.last_frame_flat = false;
         let hi_w = CANVAS_W * SS;
         let hi_h = CANVAS_H * SS;
         self.hi_pixels.fill(0);
@@ -1568,7 +1579,7 @@ pub(crate) fn render_liquid_glass_capsule_knob(
             let px = x as f32 * inv_ss;
             let lx = px - cap_cx;
             let sd = sd_rounded_box(lx, ly, half_w, half_h, radius);
-            if sd > 0.65 {
+            if sd > 0.35 {
                 continue;
             }
 
@@ -1578,7 +1589,7 @@ pub(crate) fn render_liquid_glass_capsule_knob(
                 continue;
             }
 
-            let alpha = (0.65 - sd).clamp(0.0, 1.0);
+            let alpha = ((0.28 - sd) / 0.56).clamp(0.0, 1.0);
             let depth = (-sd).max(0.0);
             let (nx, ny) = rounded_box_gradient(lx, ly, half_w, half_h, radius);
 
@@ -1617,9 +1628,9 @@ pub(crate) fn render_liquid_glass_capsule_knob(
             let dual_arc_k = (0.5 + 0.5 * (2.0 * orb_k).cos()).powi(2);
             let base_arc_k = (0.5 + 0.5 * (2.0 * (theta_k - 0.7)).cos()).powf(2.2);
             let spec_arc = dual_arc_k * 0.72 + base_arc_k * 0.38;
-            let rim = (-((depth - 0.50) / 0.52).powi(2)).exp()
+            let rim = (-((depth - 0.36) / 0.40).powi(2)).exp()
                 * (0.28 + spec_arc)
-                * if light_bg { 158.0 } else { 188.0 };
+                * if light_bg { 164.0 } else { 196.0 };
 
             r += rim * (0.85 + 0.25 * pr);
             g += rim * (0.88 + 0.20 * pg);

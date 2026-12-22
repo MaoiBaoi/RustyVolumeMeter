@@ -19,6 +19,8 @@ mod windows;
 #[cfg(target_os = "windows")]
 mod windows_mixer;
 #[cfg(target_os = "windows")]
+mod windows_placement;
+#[cfg(target_os = "windows")]
 mod windows_settings;
 
 #[cfg(target_os = "macos")]
@@ -74,5 +76,38 @@ pub fn trigger_osd_test() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         true
+    }
+}
+
+pub fn quit_osd() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::quit_osd();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn toggle_osd_placement() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::toggle_osd_placement();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn is_osd_placement_active() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::is_osd_placement_active();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }
