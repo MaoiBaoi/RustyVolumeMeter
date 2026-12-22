@@ -33,13 +33,15 @@ All changes apply live without restarting:
 - **Min / Max circle size (px):** Ignore circles that are too small or too large (default: 42 to 520 px)
 - **Min speed (px/s):** Prevent slow accidental loops from triggering (default: 220 px/s)
 
-### Position, Reliability & Diagnostics (`v1.1.2`)
+### Position, Reliability & Diagnostics (`v1.1.3`)
 
 - **Edit position & size:** Toggle edit mode from Settings to drag the pill (or the **Drag to move** badge) anywhere across single or multi-monitor setups and resize live from `70%` to `200%` with **Reset** back to bottom-center / `100%`.
+- **Always-crisp digits:** Native hinted Segoe UI Semibold digits stay sharp on Windows on every frame, including during the subtle 3D micro-tilt.
 - **Zone-based mixer scrolling:** In the expanded mixer, scrolling over an icon or slider adjusts that row's volume (`+/-2%`); scrolling over the right percentage column or scrollbar scrolls the app list.
 - **Smoother mixer expansion:** 240 ms cubic ease-out paced by a scoped high-resolution timer (`timeBeginPeriod(1)` only while animating), cached backdrop blur, paused live-blur capture during expand, optimized glass shader, and alpha-only fade-out updates.
 - **Tray & debug options:** Optional **Run without tray icon** (with a **Quit OSD** button in Settings) and opt-in **Enable debug logging (`debug.log`)** with 1 MB auto-rotation (`debug.log.old`) plus an **Open Logs** button. Unhandled panics always record to `crash.log`.
-- **Windows stability fixes:** Upgraded Windows 10/11 native volume OSD suppression (`SetWinEventHook` on `EVENT_OBJECT_SHOW` + `LWA_ALPHA = 0`) and automatic recovery after sleep, display changes, audio endpoint loss, or Explorer restarts (`TaskbarCreated`).
+- **Windows 10/11 OSD suppression & recovery:** 4-layer native volume OSD suppression (`LWA_ALPHA = 0`, empty `SetWindowRgn` on `NativeHWNDHost` and `DirectUIHWND`, off-screen park at `-32000,-32000`, and `SW_HIDE`, fully restored on disable) with `SetWinEventHook(EVENT_OBJECT_SHOW)` plus automatic recovery after sleep, display changes, audio endpoint loss, or Explorer restarts (`TaskbarCreated`).
+- **macOS & Linux parity (Wave 1):** Added `debug.log`/`crash.log`, live `hide_tray_icon` (macOS), config-based custom position & 2x-supersampled scaling (`70%` to `200%`), and circle gesture support (`NSEvent.mouseLocation` on macOS, `XQueryPointer` on Linux X11).
 
 ---
 
@@ -90,7 +92,7 @@ When hidden (idle), **RustyVolumeMeter** uses **`0%` CPU** and **`~16.7 MB` RAM*
 | **macOS** | CoreAudio (`AudioObject` / Listener) | Borderless `NSWindow` + `CGWindowListCreateImage` + `NSStatusBar` | `~/Library/LaunchAgents/*.plist` | Not supported yet (`OSDUIHelper` requires SIP/Media-Key tap) |
 | **Linux** | PipeWire (`wpctl`) / PulseAudio (`pactl`) | X11 ARGB Compositor Overlay + Wayland Translucent Fallback | `~/.config/autostart/*.desktop` | KDE Plasma (`plasmarc` via `kwriteconfig6`/`5`); GNOME uses extensions; tiling WMs have none |
 
-*Note: Tested on Windows 11. The macOS and Linux backends, settings dialogs, autostart writers, and KDE Plasma OSD toggle have not yet been tested on real macOS or Linux hardware. Circle gesture and per-app mixer are currently implemented on Windows only.*
+*Note: Tested on Windows 11. The macOS and Linux backends, settings dialogs, autostart writers, and KDE Plasma OSD toggle have not yet been tested on real macOS or Linux hardware. Circle gesture is available on Windows, macOS, and Linux X11 (pure Wayland blocks global pointer polling); per-app mixer and drag-to-move overlay are currently Windows-only.*
 
 ### VoiceMeeter & Custom Audio Backends
 

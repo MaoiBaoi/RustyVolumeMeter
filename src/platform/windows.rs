@@ -9,10 +9,11 @@ use windows::Win32::Foundation::{
     SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HALFTONE,
-    HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC,
+    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, SetWindowRgn,
+    StretchBlt, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    SRCCOPY,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -49,19 +50,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetProcessDPIAware, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_SHOW, GWL_EXSTYLE, HICON, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_SIZEALL, IDI_INFORMATION, IMAGE_ICON, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LR_DEFAULTCOLOR, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG,
-    OBJID_WINDOW, PM_NOREMOVE, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYICON,
-    SM_CYSCREEN, SM_CYSMICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_SHOW, GWL_EXSTYLE,
+    HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEALL, IDI_INFORMATION, IMAGE_ICON,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LR_DEFAULTCOLOR, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED,
+    MF_STRING, MF_UNCHECKED, MSG, OBJID_WINDOW, PM_NOREMOVE, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
+    SM_CXVIRTUALSCREEN, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{
@@ -594,11 +595,27 @@ fn cls_eq_ascii(cls: &[u16], name: &str) -> bool {
 #[derive(Clone, Copy)]
 struct SavedOsdState {
     hwnd: isize,
+    dui_child: isize,
     ex_style: isize,
     was_layered: bool,
     orig_alpha: u8,
     orig_color_key: COLORREF,
     orig_flags: LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    orig_x: i32,
+    orig_y: i32,
+}
+
+unsafe fn apply_empty_window_region(hwnd: HWND) -> i32 {
+    let rgn = CreateRectRgn(0, 0, 0, 0);
+    if rgn.0.is_null() {
+        return 0;
+    }
+    let res = SetWindowRgn(hwnd, rgn, true);
+    if res == 0 {
+        // System only takes ownership on success; avoid leaking the HRGN on failure.
+        let _ = DeleteObject(rgn);
+    }
+    res
 }
 
 /// Version-adaptive Microsoft volume OSD hider (Win10 `NativeHWNDHost`/`DirectUIHWND`
@@ -652,7 +669,7 @@ impl WindowsOsdHider {
         }
     }
 
-    unsafe fn hide_hwnd(&mut self, hwnd: HWND, cls_label: &str) {
+    unsafe fn hide_hwnd(&mut self, hwnd: HWND, cls_label: &str, dui_child: HWND) {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == std::process::id() {
@@ -662,47 +679,74 @@ impl WindowsOsdHider {
         let already_saved = self.saved.iter().any(|s| s.hwnd == raw);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let was_layered = (ex_style as u32 & WS_EX_LAYERED.0) != 0;
+        let mut orig_alpha = 255u8;
+        let mut orig_key = COLORREF(0);
+        let mut orig_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if was_layered {
+            let _ = GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut orig_key),
+                Some(&mut orig_alpha),
+                Some(&mut orig_flags),
+            );
+        }
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rc);
         if !already_saved {
-            let mut orig_key = COLORREF(0);
-            let mut orig_alpha = 255u8;
-            let mut orig_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            if was_layered {
-                let _ = GetLayeredWindowAttributes(
-                    hwnd,
-                    Some(&mut orig_key),
-                    Some(&mut orig_alpha),
-                    Some(&mut orig_flags),
-                );
-            }
             self.saved.push(SavedOsdState {
                 hwnd: raw,
+                dui_child: dui_child.0 as isize,
                 ex_style,
                 was_layered,
                 orig_alpha,
                 orig_color_key: orig_key,
                 orig_flags,
+                orig_x: rc.left,
+                orig_y: rc.top,
             });
         }
+        let was_vis = IsWindowVisible(hwnd).as_bool();
         let want_ex = ex_style | WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
         if want_ex != ex_style {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want_ex);
         }
-        // Force 0% opacity so even if Explorer calls SW_SHOW before our hook hides it, zero flash is visible.
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-        let was_vis = IsWindowVisible(hwnd).as_bool();
+        // Layer 1: force 0% opacity (blocks layered compositing).
+        let lwa_ok = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok();
+        // Layer 2: clip window & DirectUIHWND child to an empty 0x0 region so even if Explorer
+        // calls SW_SHOW and resets alpha between hook ticks, zero pixels can be rendered.
+        let rgn_res = apply_empty_window_region(hwnd);
+        let mut dui_rgn_res = -1;
+        if !dui_child.0.is_null() {
+            dui_rgn_res = apply_empty_window_region(dui_child);
+            if IsWindowVisible(dui_child).as_bool() {
+                let _ = ShowWindow(dui_child, SW_HIDE);
+            }
+        }
+        // Layer 3: park off-screen at (-32000, -32000) (restored on disable).
+        let pos_ok = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+        )
+        .is_ok();
+        // Layer 4: hide the host window itself.
         if was_vis {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         if !already_saved || was_vis {
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rc);
             log_line(
                 "HideOSD",
                 &format!(
-                    "Suppressed {cls_label} hwnd=0x{:X} pid={pid} size={}x{} was_visible={was_vis}",
+                    "Suppressed {cls_label} hwnd=0x{:X} pid={pid} rect=({},{}) size={}x{} was_vis={was_vis} layered={was_layered} orig_a={orig_alpha} lwa={lwa_ok} rgn={rgn_res} dui_rgn={dui_rgn_res} offscreen={pos_ok}",
                     raw as usize,
+                    rc.left,
+                    rc.top,
                     rc.right - rc.left,
-                    rc.bottom - rc.top
+                    rc.bottom - rc.top,
                 ),
             );
         }
@@ -719,17 +763,16 @@ impl WindowsOsdHider {
         }
         let cls = &cls_buf[..len];
         if cls_eq_ascii(cls, "NativeHWNDHost") {
-            let has_dui = FindWindowExW(hwnd, HWND::default(), w!("DirectUIHWND"), None)
-                .map(|h| !h.0.is_null())
-                .unwrap_or(false);
-            if has_dui {
+            let dui = FindWindowExW(hwnd, HWND::default(), w!("DirectUIHWND"), None)
+                .unwrap_or_default();
+            if !dui.0.is_null() {
                 let mut rc = RECT::default();
                 if GetWindowRect(hwnd, &mut rc).is_ok() {
                     let s = Self::dpi_scale(hwnd);
                     let w = rc.right - rc.left;
                     let h = rc.bottom - rc.top;
                     if w > 0 && w <= (540.0 * s) as i32 && h > 0 && h <= (360.0 * s) as i32 {
-                        self.hide_hwnd(hwnd, "Win10 NativeHWNDHost");
+                        self.hide_hwnd(hwnd, "Win10 NativeHWNDHost", dui);
                     }
                 }
             }
@@ -752,7 +795,7 @@ impl WindowsOsdHider {
                     let w = rc.right - rc.left;
                     let h = rc.bottom - rc.top;
                     if w > 0 && w <= (440.0 * s) as i32 && h > 0 && h <= (180.0 * s) as i32 {
-                        self.hide_hwnd(hwnd, "Win11 XamlExplorerHostIslandWindow");
+                        self.hide_hwnd(hwnd, "Win11 XamlExplorerHostIslandWindow", HWND::default());
                     }
                 }
             }
@@ -788,6 +831,23 @@ impl WindowsOsdHider {
         for st in self.saved.drain(..) {
             let hwnd = HWND(st.hwnd as *mut c_void);
             if IsWindow(hwnd).as_bool() {
+                let _ = SetWindowRgn(hwnd, HRGN::default(), true);
+                let dui = HWND(st.dui_child as *mut c_void);
+                if !dui.0.is_null() && IsWindow(dui).as_bool() {
+                    let _ = SetWindowRgn(dui, HRGN::default(), true);
+                    let _ = ShowWindow(dui, SW_SHOWNOACTIVATE);
+                }
+                if st.orig_x > -30000 && st.orig_y > -30000 {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        st.orig_x,
+                        st.orig_y,
+                        0,
+                        0,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+                    );
+                }
                 if st.was_layered {
                     let flags = if st.orig_flags.0 == 0 { LWA_ALPHA } else { st.orig_flags };
                     let _ = SetLayeredWindowAttributes(hwnd, st.orig_color_key, st.orig_alpha, flags);
